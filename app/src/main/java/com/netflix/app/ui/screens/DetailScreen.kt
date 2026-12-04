@@ -187,7 +187,10 @@ fun DetailScreen(id: String, nav: Nav, autoDownload: Boolean = false) {
 
     fun startDownload(episodeId: String? = null) {
         if (downloadBusy) return
+        // Movies have no episode list: their play id is the title id, exactly what
+        // the player passes to the site player.
         val ep = episodeId ?: downloadEpisode?.id ?: resumeEpisode
+            ?: if (t.type == TitleType.MOVIE) t.id else null
         if (ep == null) {
             Toast.makeText(context, "No episode to download yet.", Toast.LENGTH_SHORT).show()
             return
