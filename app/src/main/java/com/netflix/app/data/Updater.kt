@@ -1,6 +1,9 @@
 package com.netflix.app.data
 
+import android.content.Context
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -52,6 +55,54 @@ object Updater {
                 pageUrl = o.optString("html_url"),
                 apkUrl = apk,
             )
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    /**
+     * Downloads the release APK into the app cache. Progress is reported as a
+     * percentage (-1 while the size is unknown).
+     */
+    suspend fun downloadApk(
+        context: Context,
+        url: String,
+        onProgress: (Int) -> Unit,
+    ): File? = withContext(Dispatchers.IO) {
+        var conn: HttpURLConnection? = null
+        try {
+            conn = URL(url).openConnection() as HttpURLConnection
+            conn.setRequestProperty("User-Agent", "NetflixCloneUpdater")
+            conn.connectTimeout = 15_000
+            conn.readTimeout = 30_000
+            conn.instanceFollowRedirects = true
+            if (conn.responseCode !in 200..299) return@withContext null
+            val total = conn.contentLengthLong
+            val dir = File(context.cacheDir, "updates").apply { mkdirs() }
+            dir.listFiles()?.forEach { it.delete() }
+            val out = File(dir, "update.apk")
+            conn.inputStream.use { input ->
+                out.outputStream().use { sink ->
+                    val buffer = ByteArray(64 * 1024)
+                    var read: Int
+                    var done = 0L
+                    var lastPct = -1
+                    while (input.read(buffer).also { read = it } > 0) {
+                        sink.write(buffer, 0, read)
+                        done += read
+                        if (total > 0) {
+                            val pct = ((done * 100) / total).toInt()
+                            if (pct != lastPct) {
+                                lastPct = pct
+                                withContext(Dispatchers.Main) { onProgress(pct) }
+                            }
+                        }
+                    }
+                }
+            }
+            out
         } catch (_: Exception) {
             null
         } finally {

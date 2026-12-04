@@ -29,6 +29,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -37,6 +38,22 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import com.netflix.app.BuildConfig
 import com.netflix.app.data.Updater
+import android.content.Context
+import android.os.Build
+import android.provider.Settings
+import android.widget.Toast
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
+import kotlinx.coroutines.launch
+import java.io.File
 import com.netflix.app.data.NetMirrorSession
 import com.netflix.app.ui.components.BottomSection
 import com.netflix.app.ui.components.NetflixBottomBar
@@ -93,7 +110,64 @@ class Nav(val c: NavHostController) {
 @Composable
 fun AppNav() {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var update by remember { mutableStateOf<Updater.Release?>(null) }
+    var downloading by remember { mutableStateOf(false) }
+    var progress by remember { mutableIntStateOf(-1) }
+
+    fun openBrowser(release: Updater.Release) {
+        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(release.pageUrl))) }
+    }
+
+    fun launchInstaller(apk: File) {
+        runCatching {
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.updates", apk)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }
+    }
+
+    fun startUpdate(release: Updater.Release) {
+        val url = release.apkUrl
+        if (url == null) {
+            openBrowser(release)
+            update = null
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 26 && !context.packageManager.canRequestPackageInstalls()) {
+            Toast.makeText(context, "Allow installs from this app, then tap Update again.", Toast.LENGTH_LONG).show()
+            runCatching {
+                context.startActivity(
+                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}")),
+                )
+            }
+            return
+        }
+        downloading = true
+        progress = -1
+        scope.launch {
+            val apk = Updater.downloadApk(context, url) { progress = it }
+            downloading = false
+            if (apk != null) {
+                update = null
+                launchInstaller(apk)
+            } else {
+                Toast.makeText(context, "Update download failed. Check your connection.", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    fun cleanNotes(raw: String): String = raw
+        .replace("\uFEFF", "")
+        .replace("**", "")
+        .replace("###", "")
+        .replace("##", "")
+        .replace("#", "")
+        .replace("`", "")
+        .trim()
     LaunchedEffect(Unit) {
         val release = Updater.latest() ?: return@LaunchedEffect
         if (Updater.isNewer(release.version, BuildConfig.VERSION_NAME)) update = release
@@ -213,26 +287,61 @@ fun AppNav() {
 
         update?.let { release ->
             AlertDialog(
-                onDismissRequest = { update = null },
+                onDismissRequest = { if (!downloading) update = null },
                 containerColor = Color(0xFF1F1F1F),
                 titleContentColor = Color.White,
                 textContentColor = Color(0xFFB3B3B3),
                 title = { Text("Update available", fontWeight = FontWeight.Bold) },
                 text = {
-                    Text(
-                        "Version ${release.version} is available. You're on ${BuildConfig.VERSION_NAME}.",
-                        fontSize = 14.sp,
-                    )
+                    Column {
+                        Text(
+                            "Version ${release.version} is available. You're on ${BuildConfig.VERSION_NAME}.",
+                            fontSize = 14.sp,
+                            color = Color(0xFFB3B3B3),
+                        )
+                        val notes = cleanNotes(release.notes)
+                        if (notes.isNotBlank()) {
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                notes,
+                                fontSize = 13.sp,
+                                color = Color(0xFFD0D0D0),
+                                modifier = Modifier
+                                    .heightIn(max = 220.dp)
+                                    .verticalScroll(rememberScrollState()),
+                            )
+                        }
+                        if (downloading) {
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                if (progress >= 0) "Downloading $progress%" else "Starting download?",
+                                fontSize = 13.sp,
+                                color = Color(0xFFE50914),
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
                 },
                 confirmButton = {
-                    TextButton(onClick = {
-                        val target = release.apkUrl ?: release.pageUrl
-                        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target))) }
-                        update = null
-                    }) { Text("Update", color = Color(0xFFE50914), fontWeight = FontWeight.Bold) }
+                    TextButton(
+                        enabled = !downloading,
+                        onClick = { startUpdate(release) },
+                    ) {
+                        Text(
+                            when {
+                                !downloading -> "Update"
+                                progress >= 0 -> "$progress%"
+                                else -> "Downloading?"
+                            },
+                            color = Color(0xFFE50914),
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
                 },
                 dismissButton = {
-                    TextButton(onClick = { update = null }) { Text("Later", color = Color.White) }
+                    TextButton(enabled = !downloading, onClick = { update = null }) {
+                        Text("Later", color = Color.White)
+                    }
                 },
             )
         }
