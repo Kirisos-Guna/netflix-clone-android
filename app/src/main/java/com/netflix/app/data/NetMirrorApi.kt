@@ -377,6 +377,15 @@ object NetMirrorApi {
     private const val BUSY_COPY =
         "NetMirror is rate-limiting this network and is serving its \"Too Many Requests\" clip instead of the title. Wait a few minutes, then tap Retry."
 
+    /** Player endpoint only: no playlist probe, for CDNs that reject HEAD-style reads. */
+    suspend fun playerInfo(playId: String, ott: String = "nf"): Stream = withContext(Dispatchers.IO) {
+        val base = baseUrl()
+        val json = JSONObject(apiGet("$base/newtv/player.php?id=$playId", apiHeaders(ott)))
+        val link = json.optString("video_link")
+        if (link.isBlank()) throw NetException("Player returned no video link")
+        Stream(link, json.optString("referer").ifBlank { REFERER })
+    }
+
     suspend fun stream(playId: String, ott: String = "nf"): Stream = withContext(Dispatchers.IO) {
         val base = baseUrl()
         val json = JSONObject(apiGet("$base/newtv/player.php?id=$playId", apiHeaders(ott)))

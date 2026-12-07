@@ -47,6 +47,12 @@ object AppStore {
     /** Last successful home feed, serialized so a cold start has content instantly. */
     fun homeCache(): String? = prefs?.getString(KEY_HOME_CACHE, null)
 
+    fun homeFromWeb(): Boolean = prefs?.getBoolean("home_from_web", false) == true
+
+    fun setHomeFromWeb(value: Boolean) {
+        prefs?.edit { putBoolean("home_from_web", value) }
+    }
+
     fun setHomeCache(json: String) {
         prefs?.edit { putString(KEY_HOME_CACHE, json) }
     }

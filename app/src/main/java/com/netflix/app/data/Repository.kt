@@ -175,6 +175,11 @@ object Repository {
 
     fun byId(id: String): Title? = cache[id]
 
+    /** True while the rows on screen are the website's own home rows. */
+    @Volatile
+    var fromWebHome: Boolean = false
+        private set
+
     fun originOf(id: String): String = origins[id] ?: NetMirrorApi.DEFAULT_ORIGIN
 
     // ------------------------------------------------------------------ home
@@ -195,6 +200,47 @@ object Repository {
         loading.value = true
         error.value = null
         try {
+            // The site's own home first: same rows, same order, same card ids.
+            val web = runCatchingCancellable { NfHome.rails() }.getOrNull().orEmpty()
+            if (web.isNotEmpty()) {
+                fromWebHome = true
+                rowMap.clear()
+                rows.clear()
+                rowMap["Continue Watching"] = Row("Continue Watching", emptyList(), RowStyle.CONTINUE)
+                web.forEach { rail ->
+                    val top = rail.title.startsWith("Top 10", true)
+                    val items = rail.ids.mapIndexed { index, id ->
+                        val known = cache[id]
+                        if (known != null && (!top || known.top10Rank != null)) known
+                        else {
+                            val title = (known ?: Title(
+                                id = id,
+                                name = "",
+                                type = TitleType.MOVIE,
+                                year = 0,
+                                maturity = "",
+                                synopsis = "",
+                                genres = emptyList(),
+                                cast = emptyList(),
+                                creators = "",
+                                poster = NetMirrorApi.poster(id),
+                                backdrop = NetMirrorApi.backdrop(id),
+                                matchPct = 90,
+                            ).also { cache[id] = it; origins[id] = NetMirrorApi.DEFAULT_ORIGIN })
+                                .copy(top10Rank = if (top) index + 1 else known?.top10Rank)
+                            cache[id] = title
+                            title
+                        }
+                    }
+                    rowMap[rail.title] = Row(rail.title, items, if (top) RowStyle.TOP10 else RowStyle.POSTER)
+                }
+                publish()
+                loaded.value = true
+                saveHomeCache()
+                return
+            }
+            fromWebHome = false
+
             // Keep any cached rows on screen until the first network batch is
             // ready; clearing here made the feed visibly blink back to a spinner.
             val feed = NetMirrorApi.search("")
@@ -401,6 +447,7 @@ object Repository {
     }
 
     private fun saveHomeCache() {
+        AppStore.setHomeFromWeb(fromWebHome)
         val out = JSONArray()
         rowMap.values.forEach { row ->
             if (row.style == RowStyle.CONTINUE || row.items.isEmpty()) return@forEach
@@ -418,6 +465,7 @@ object Repository {
     }
 
     private fun restoreHomeCache() {
+        fromWebHome = AppStore.homeFromWeb()
         val raw = AppStore.homeCache() ?: return
         val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return
         if (arr.length() == 0) return

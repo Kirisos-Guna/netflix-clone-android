@@ -45,6 +45,8 @@ import com.netflix.app.data.NetMirrorSession
 import com.netflix.app.data.OfflineDownloads
 import com.netflix.app.data.Profile
 import com.netflix.app.data.Repository
+import com.netflix.app.prime.ui.components.BrandMark
+import com.netflix.app.prime.ui.components.PrimeBlue
 import com.netflix.app.ui.Nav
 import com.netflix.app.ui.components.*
 import com.netflix.app.ui.theme.FxColors
@@ -144,6 +146,13 @@ fun MyScreen(nav: Nav) {
             } else {
                 PosterRow(myList) { nav.detail(it.id) }
             }
+        }
+        item {
+            Spacer(Modifier.height(26.dp))
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                PrimeLogo { nav.prime() }
+            }
+            Spacer(Modifier.height(10.dp))
         }
     }
 
@@ -477,5 +486,16 @@ fun MyListScreen(nav: Nav) {
                 items(titles, key = { it.id }) { t -> PosterCard(t, 200.dp) { nav.detail(t.id) } }
             }
         }
+    }
+}
+
+/** Amazon Prime wordmark with its smile, opening the Prime front end. */
+@Composable
+private fun PrimeLogo(onClick: () -> Unit) {
+    Box(
+        Modifier.clip(RoundedCornerShape(10.dp)).noRippleClick(onClick).padding(horizontal = 18.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        BrandMark(color = PrimeBlue, size = 26.sp)
     }
 }

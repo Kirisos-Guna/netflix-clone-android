@@ -80,13 +80,17 @@ fun HomeScreen(nav: Nav, filter: TitleType? = null, genre: String? = null, onBac
         title.startsWith("Trending", true) -> 4
         else -> 5
     }
-    val ordered = baseRows.sortedBy { row ->
+    // The website's home keeps its own running order; the API feed is ranked.
+    val ordered = if (com.netflix.app.data.Repository.fromWebHome) baseRows else baseRows.sortedBy { row ->
         if (row.style == RowStyle.CONTINUE) -1 else rank(row.title)
     }
 
     // Every title appears once on the page: the first rail that has it keeps it.
     val seenIds = HashSet<String>()
-    val deduped = ordered.mapNotNull { row ->
+    val deduped = if (com.netflix.app.data.Repository.fromWebHome) ordered.mapNotNull { row ->
+        // The site repeats titles across rows on purpose; keep its rows intact.
+        if (row.style == RowStyle.CONTINUE || row.items.size >= 2) row else null
+    } else ordered.mapNotNull { row ->
         if (row.style == RowStyle.CONTINUE) row
         else {
             val items = row.items.filter { seenIds.add(it.id) }

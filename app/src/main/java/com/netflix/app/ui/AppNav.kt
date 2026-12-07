@@ -55,6 +55,7 @@ import androidx.core.content.FileProvider
 import kotlinx.coroutines.launch
 import java.io.File
 import com.netflix.app.data.NetMirrorSession
+import com.netflix.app.prime.PrimeApp
 import com.netflix.app.ui.components.BottomSection
 import com.netflix.app.ui.components.NetflixBottomBar
 import com.netflix.app.ui.screens.*
@@ -73,6 +74,7 @@ object Routes {
     const val BROWSE = "browse/{kind}/{genre}"
     const val MY_LIST = "mylist"
     const val NEW_HOT = "newhot"
+    const val PRIME = "prime"
     const val DOWNLOADS = "downloads"
     const val OFFLINE = "offline/{id}"
     fun detail(id: String, download: Boolean = false) = "detail/$id?download=${if (download) 1 else 0}"
@@ -92,6 +94,7 @@ class Nav(val c: NavHostController) {
     fun browse(kind: String, genre: String = "all") = c.navigate(Routes.browse(kind, genre))
     fun myList() = c.navigate(Routes.MY_LIST)
     fun newHot() = c.navigate(Routes.NEW_HOT) { launchSingleTop = true }
+    fun prime() = c.navigate(Routes.PRIME)
     fun downloads() = c.navigate(Routes.DOWNLOADS)
     fun offline(id: String) = c.navigate(Routes.offline(id))
     fun home() = c.navigate(Routes.MAIN) {
@@ -273,6 +276,7 @@ fun AppNav() {
             }
             composable(Routes.MY_LIST) { MyListScreen(nav) }
             composable(Routes.NEW_HOT) { NewHotScreen(nav) }
+            composable(Routes.PRIME) { PrimeApp(onExit = { nav.back() }) }
             composable(Routes.DOWNLOADS) { DownloadsScreen(nav) }
             composable(
                 Routes.OFFLINE,

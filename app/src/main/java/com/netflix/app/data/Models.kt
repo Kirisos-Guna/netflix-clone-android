@@ -55,6 +55,19 @@ data class Title(
                 else -> ""
             }
         }
+
+    /**
+     * The 16:9 card artwork the website's home shows for this id
+     * (`imgcdn.kim/poster/341/<id>.jpg`). `poster` is the portrait 2:3 art.
+     */
+    val widePoster: String
+        get() {
+            // Only Netflix's numeric ids have the 16:9 `/poster/341/` asset.
+            if (id.isBlank() || id.any { !it.isDigit() }) return poster
+            val host = Regex("^(https?://[^/]+)").find(poster)?.groupValues?.getOrNull(1)
+                ?: "https://imgcdn.kim"
+            return "$host/poster/341/$id.jpg"
+        }
 }
 
 data class Row(val title: String, val items: List<Title>, val style: RowStyle = RowStyle.POSTER)

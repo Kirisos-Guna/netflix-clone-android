@@ -134,7 +134,75 @@ private const val POLL_JS = """
 })()
 """
 
-private fun mintJs(playId: String): String {
+/**
+ * Opens the site's provider grid (nine-dot button) and taps the Prime tile.
+ * The popup only exists after the grid is opened, so this runs both steps.
+ */
+private fun openOttPickerJs(ott: String): String = """
+(function(){
+  function clickGrid(){
+    try{ var more=document.querySelector('button.moreOTT, .moreOTT'); if(more){ more.click(); return true; } }catch(e){}
+    var all = Array.prototype.slice.call(document.querySelectorAll('svg,button,a,div,span,i'));
+    for (var i=0;i<all.length;i++){
+      var el=all[i];
+      var t=((el.className&&el.className.baseVal!==undefined?el.className.baseVal:el.className)||'')+' '+
+            (el.id||'')+' '+(el.getAttribute&&(el.getAttribute('aria-label')||el.title)||'');
+      t=t.toLowerCase();
+      if (t.indexOf('grid')!==-1||t.indexOf('dots')!==-1||t.indexOf('apps')!==-1){
+        try{el.click();return true;}catch(e){}
+      }
+      if (el.tagName.toLowerCase()==='svg' && el.querySelectorAll('circle').length>=9){
+        try{(el.parentElement||el).click();return true;}catch(e){}
+      }
+    }
+    return false;
+  }
+  function clickPrime(){
+    var want='$ott'.toLowerCase()==='pv'?'prime':('$ott'.toLowerCase());
+    var all=Array.prototype.slice.call(document.querySelectorAll('a,button,div,img,span'));
+    for (var i=0;i<all.length;i++){
+      var el=all[i];
+      var txt=(((el.innerText||'')+' '+(el.alt||'')+' '+(el.title||'')).toLowerCase());
+      var r=el.getBoundingClientRect?el.getBoundingClientRect():{width:0,height:0};
+      if (txt.indexOf(want)!==-1 && r.width>60 && r.height>40){
+        try{el.click();return true;}catch(e){}
+      }
+    }
+    return false;
+  }
+  var opened=clickGrid();
+  console.log('OTT grid='+opened);
+  if(!opened){
+    try{
+      var cand=[];
+      var all=Array.prototype.slice.call(document.querySelectorAll('svg,i,button,a,div'));
+      for(var i=0;i<all.length;i++){
+        var e=all[i]; var r=e.getBoundingClientRect?e.getBoundingClientRect():{top:0,left:0,width:0,height:0};
+        if(r.top<160 && r.left>window.innerWidth*0.45 && r.width>10 && r.width<120 && r.height>10 && r.height<120){
+          var cls=(e.className&&e.className.baseVal!==undefined?e.className.baseVal:''+e.className);
+          cand.push(e.tagName+'.'+cls+'#'+(e.id||''));
+        }
+      }
+      console.log('OTT cand='+cand.slice(0,12).join(' | '));
+    }catch(e){}
+  }
+  setTimeout(function(){
+    var p=clickPrime();
+    console.log('OTT prime='+p);
+    setTimeout(function(){
+      try{
+        var ls=[]; for(var i=0;i<localStorage.length;i++){var k=localStorage.key(i);ls.push(k+'='+localStorage.getItem(k));}
+        console.log('OTT ls='+ls.join(';'));
+        console.log('OTT cookie='+document.cookie);
+        console.log('OTT url='+location.href);
+      }catch(e){console.log('OTT err '+e);}
+    }, 1500);
+  }, 900);
+  return opened ? 'grid' : 'nogrid';
+})();
+"""
+
+private fun mintJs(playId: String, ott: String): String {
     val safeId = Uri.encode(playId)
     val body = "id=$safeId"
     return """
@@ -142,7 +210,7 @@ private fun mintJs(playId: String): String {
       fetch('/play.php',{
         method:'POST',
         credentials:'include',
-        headers:{'Content-Type':'application/x-www-form-urlencoded; charset=UTF-8','X-Requested-With':'XMLHttpRequest'},
+        headers:{'Content-Type':'application/x-www-form-urlencoded; charset=UTF-8','X-Requested-With':'XMLHttpRequest','Ott':'$ott'},
         body:'$body'
       }).then(function(r){return r.text()}).then(function(t){
         var h=JSON.parse(t).h;
@@ -748,7 +816,7 @@ fun PlayerScreen(id: String, episodeId: String?, startDownload: Boolean = false,
                             curText = -1
                         }
                         subtitleOptions.forEach { opt ->
-                            SheetOption(opt.name + if (opt.language.isNotBlank()) " (${opt.language})" else "", !subtitlesOff && opt.index == curText) {
+                            SheetOption(opt.name, !subtitlesOff && opt.index == curText) {
                                 val wv = webRef; wv?.evaluateJavascript("try{window.jwplayer().setCurrentCaptions(${opt.index})}catch(e){}", null)
                                 curText = opt.index
                             }
@@ -805,7 +873,7 @@ fun PlayerScreen(id: String, episodeId: String?, startDownload: Boolean = false,
                         SheetOption("Off", downloadText < 0) { downloadText = -1 }
                         subtitleOptions.forEachIndexed { i, opt ->
                             SheetOption(
-                                opt.name + if (opt.language.isNotBlank()) " (${opt.language})" else "",
+                                opt.name,
                                 downloadText == i,
                             ) { downloadText = i }
                         }
@@ -838,12 +906,18 @@ internal fun HiddenPlayer(
     modifier: Modifier = Modifier,
     /** True when the WebView only resolves a stream: never plays audio or video. */
     background: Boolean = false,
+    /** Keep the site player's own controls visible (web-player mode). */
+    siteControls: Boolean = false,
+    /** NetMirror OTT code used when minting the player token. */
+    ott: String = "nf",
 ) {
     val context = LocalContext.current
     var webView by remember { mutableStateOf<WebView?>(null) }
     var h by remember { mutableStateOf<String?>(null) }
     var mintedAt by remember { mutableLongStateOf(0L) }
     var mintIssued by remember { mutableStateOf(false) }
+    var ottClicked by remember { mutableStateOf(false) }
+    var ottAt by remember { mutableLongStateOf(0L) }
     var mutedAt by remember { mutableLongStateOf(0L) }
     var done by remember { mutableStateOf(false) }
     var pageUrl by remember { mutableStateOf("") }
@@ -854,10 +928,18 @@ internal fun HiddenPlayer(
             val wv = webView
             val url = pageUrl
             val now = System.currentTimeMillis()
-            if (wv != null && !mintIssued && url.startsWith("https://net11.cc") && !url.contains("/login")) {
+            // The site keeps the chosen provider in an "ott" cookie. Setting it
+            // directly switches the session without driving the picker UI.
+            if (wv != null && ott != "nf" && !ottClicked && url.startsWith("https://net11.cc")) {
+                ottClicked = true
+                ottAt = now
+                wv.evaluateJavascript("try{document.cookie='ott=$ott; path=/';}catch(e){}", null)
+            }
+            val ottReady = ott == "nf" || (ottClicked && now - ottAt > 600)
+            if (wv != null && ottReady && !mintIssued && url.startsWith("https://net11.cc") && !url.contains("/login")) {
                 mintIssued = true
                 mintedAt = now
-                wv.evaluateJavascript(mintJs(playId), null)
+                wv.evaluateJavascript(mintJs(playId, ott), null)
             }
             if (url.contains("/login") && !done) {
                 done = true
@@ -870,7 +952,7 @@ internal fun HiddenPlayer(
             }
             if (wv != null && url.startsWith(PLAYER_HOST) && now - mutedAt > 3000) {
                 mutedAt = now
-                wv.evaluateJavascript(HIDE_CONTROLS_JS, null)
+                if (!siteControls) wv.evaluateJavascript(HIDE_CONTROLS_JS, null)
                 wv.evaluateJavascript(POLL_JS, null)
             }
             if (background && wv != null) {
@@ -934,7 +1016,7 @@ internal fun HiddenPlayer(
                         if (url?.startsWith("$PLAYER_HOST/play.php") == true) {
                             val token = url.substringAfter("&in=", "").substringBefore("&")
                             if (token.isNotBlank()) h = token
-                            view.evaluateJavascript(HIDE_CONTROLS_JS, null)
+                            if (!siteControls) view.evaluateJavascript(HIDE_CONTROLS_JS, null)
                             view.evaluateJavascript(POLL_JS, null)
                         }
                     }
