@@ -79,12 +79,18 @@ fun PrimeShell(onExit: () -> Unit) {
     fun open(id: String) = nav.navigate("details/$id")
     fun play(id: String, s: Int, e: Int) = nav.navigate("player/$id/$s/$e")
     fun restart(id: String) {
+        com.netflix.app.prime.data.AppState.clearProgress(id)
         val t = com.netflix.app.prime.data.PrimeRepo.titleOrStub(id)
         if (t.seasons.isNotEmpty()) nav.navigate("player/$id/${t.seasons.first().number}/1?restart=true") else nav.navigate("player/$id/0/0?restart=true")
     }
     fun playDefault(id: String) {
         val t = com.netflix.app.prime.data.PrimeRepo.titleOrStub(id)
-        if (t.seasons.isNotEmpty()) play(id, t.seasons.last().number, 1) else play(id, 0, 0)
+        val pr = com.netflix.app.prime.data.AppState.progressFor(id)
+        when {
+            pr != null && pr.season > 0 -> play(id, pr.season, pr.episode)
+            t.seasons.isNotEmpty() -> play(id, t.seasons.last().number, 1)
+            else -> play(id, 0, 0)
+        }
     }
 
     Scaffold(
@@ -102,7 +108,11 @@ fun PrimeShell(onExit: () -> Unit) {
             }
             composable("settings") { SettingsScreen(onBack = { nav.popBackStack() }, onPage = { nav.navigate("settings/$it") }) }
             composable("settings/{page}", arguments = listOf(navArgument("page") { type = NavType.StringType })) {
-                SettingsSubScreen(it.arguments!!.getString("page")!!, onBack = { nav.popBackStack() })
+                SettingsSubScreen(
+                    it.arguments!!.getString("page")!!,
+                    onBack = { nav.popBackStack() },
+                    onPage = { p -> nav.navigate("settings/$p") },
+                )
             }
             composable("details/{id}", arguments = listOf(navArgument("id") { type = NavType.StringType })) {
                 DetailsScreen(

@@ -145,8 +145,12 @@ fun Top10Card(rank: Int, t: Title, onClick: () -> Unit) {
 @Composable
 fun ContinueCard(t: Title, onMore: () -> Unit, onPlay: () -> Unit) {
     val p = t.progress ?: 0f
-    val total = if (t.kind == Kind.Movie) t.minutes else 45
-    val left = (total * (1 - p)).toInt()
+    val season = if (t.resumeSeason > 0) t.resumeSeason else 1
+    val episode = if (t.resumeEpisode > 0) t.resumeEpisode else 1
+    val epMinutes = t.seasons.firstOrNull { it.number == season }
+        ?.episodes?.firstOrNull { it.number == episode }?.minutes
+    val total = if (t.kind == Kind.Movie) t.minutes else (epMinutes ?: 40)
+    val left = (total * (1 - p)).toInt().coerceAtLeast(0)
     Column(Modifier.width(220.dp)) {
         PosterArt(
             t, Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(CardShape).clickable(onClick = onPlay),
@@ -159,7 +163,7 @@ fun ContinueCard(t: Title, onMore: () -> Unit, onPlay: () -> Unit) {
         Spacer(Modifier.height(10.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (t.kind == Kind.Series) {
-                Text("S1 E1", color = Color.White, fontSize = 15.sp)
+                Text("S$season E$episode", color = Color.White, fontSize = 15.sp)
                 Spacer(Modifier.width(8.dp))
             }
             Text(
@@ -174,7 +178,7 @@ fun ContinueCard(t: Title, onMore: () -> Unit, onPlay: () -> Unit) {
 
 /** Initials avatar standing in for a cast/crew photo. */
 @Composable
-fun PersonAvatar(name: String, size: Dp = 96.dp) {
+fun PersonAvatar(name: String, size: Dp = 74.dp) {
     val h = (name.hashCode() and 0x7fffffff)
     val colors = listOf(0xFF3B4A6B, 0xFF6B3B4A, 0xFF3B6B5A, 0xFF6B5A3B, 0xFF4A3B6B, 0xFF2F5E73)
     Column(Modifier.width(size + 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -185,7 +189,7 @@ fun PersonAvatar(name: String, size: Dp = 96.dp) {
             Text(name.split(" ").mapNotNull { it.firstOrNull() }.take(2).joinToString(""), color = Color.White, fontSize = (size.value * 0.32f).sp, fontWeight = FontWeight.Bold)
         }
         Spacer(Modifier.height(6.dp))
-        Text(name, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 2, textAlign = androidx.compose.ui.text.style.TextAlign.Center, lineHeight = 17.sp)
+        Text(name, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 2, textAlign = androidx.compose.ui.text.style.TextAlign.Center, lineHeight = 15.sp)
     }
 }
 

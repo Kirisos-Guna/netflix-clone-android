@@ -42,6 +42,9 @@ data class Title(
     val backdrop: String = "",
     /** Transparent title logo the site draws over the hero banner. */
     val logo: String = "",
+    /** Episode the continue-watching card resumes (0 when unknown). */
+    val resumeSeason: Int = 0,
+    val resumeEpisode: Int = 0,
 ) {
     val durationLabel: String
         get() = if (kind == Kind.Movie) "${minutes / 60} h ${minutes % 60} min"

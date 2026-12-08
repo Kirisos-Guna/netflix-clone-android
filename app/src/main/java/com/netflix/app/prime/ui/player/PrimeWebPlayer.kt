@@ -17,9 +17,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -33,19 +36,28 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Forward10
+import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.outlined.Subtitles
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -61,19 +73,24 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.netflix.app.data.NetMirrorSession
+import com.netflix.app.prime.data.AppState
 import com.netflix.app.prime.data.Kind
 import com.netflix.app.prime.data.PrimeRepo
 import com.netflix.app.prime.ui.components.findActivity
@@ -95,6 +112,8 @@ import org.json.JSONObject
  */
 private class Track(val index: Int, val name: String, val lang: String)
 
+private class QualityLevel(val index: Int, val height: Int, val label: String)
+
 private class VideoState {
     var position by mutableLongStateOf(0L)
     var duration by mutableLongStateOf(0L)
@@ -105,6 +124,8 @@ private class VideoState {
     var text by mutableStateOf<List<Track>>(emptyList())
     var curAudio by mutableIntStateOf(-1)
     var curText by mutableIntStateOf(-1)
+    var quality by mutableStateOf<List<QualityLevel>>(emptyList())
+    var curQuality by mutableIntStateOf(-1)
 }
 
 private class Bridge(private val handler: Handler, private val sink: (String) -> Unit) {
@@ -142,11 +163,19 @@ private const val POLL = """
     try{
       var v=document.querySelector('video');
       var tk=tracks();
-      var s={pos:v?Math.round(v.currentTime*1000):0,dur:v?Math.round((v.duration||0)*1000):0,paused:v?v.paused:true,audio:tk.a,text:tk.t,curAudio:-1,curText:-1};
+      var s={pos:v?Math.round(v.currentTime*1000):0,dur:v?Math.round((v.duration||0)*1000):0,paused:v?v.paused:true,audio:tk.a,text:tk.t,curAudio:-1,curText:-1,quality:[],curQuality:-1};
       try{
         var jw=window.jwplayer && window.jwplayer();
         if(jw && typeof jw.getCurrentAudioTrack==='function') s.curAudio=jw.getCurrentAudioTrack();
         if(jw && typeof jw.getCurrentCaptions==='function') s.curText=jw.getCurrentCaptions();
+      }catch(e){}
+      try{
+        var jq=window.jwplayer && window.jwplayer();
+        if(jq && typeof jq.getQualityLevels==='function'){
+          var ql=jq.getQualityLevels()||[];
+          for(var qi=0;qi<ql.length;qi++){ var qq=ql[qi]||{}; s.quality.push({i:(qq.index!==undefined?qq.index:qi),h:(qq.height||0),label:(qq.label||'')}); }
+        }
+        if(jq && typeof jq.getCurrentQuality==='function') s.curQuality=jq.getCurrentQuality();
       }catch(e){}
       PrimeBridge.onState(JSON.stringify(s));
     }catch(e){}
@@ -190,10 +219,15 @@ fun PrimeWebPlayer(titleId: String, startSeason: Int, startEpisode: Int, onBack:
 
     val state = remember { VideoState() }
     var webView by remember { mutableStateOf<WebView?>(null) }
+    // Position saved when this title was last opened; only honoured for the
+    // same episode, and only once the page has a duration.
+    val savedProgress = remember(titleId) { AppState.progressFor(titleId) }
+    var resumed by remember(playId) { mutableStateOf(false) }
     var pageUrl by remember(playId) { mutableStateOf<String?>(null) }
     var failure by remember(playId) { mutableStateOf<String?>(null) }
     var retry by remember { mutableIntStateOf(0) }
     var sheet by remember { mutableStateOf(PlayerSheet.None) }
+    var tracksPage by remember { mutableStateOf(TracksPage.Main) }
     var controls by remember { mutableStateOf(true) }
     var scrub by remember { mutableStateOf<Float?>(null) }
     var poke by remember { mutableIntStateOf(0) }
@@ -219,6 +253,74 @@ fun PrimeWebPlayer(titleId: String, startSeason: Int, startEpisode: Int, onBack:
         }
     }
 
+    // Seek to the saved position once the site's video reports a duration.
+    var resumeTarget by remember(playId) { mutableStateOf<Double?>(null) }
+    var readyAt by remember(playId) { mutableLongStateOf(0L) }
+    LaunchedEffect(playId, state.duration > 0) {
+        if (!resumed && state.duration > 0) {
+            resumed = true
+            readyAt = System.currentTimeMillis()
+            val s = savedProgress
+            if (s != null && s.playId == playId && s.fraction in 0.002f..0.94f) {
+                val target = s.fraction * state.duration / 1000.0
+                resumeTarget = target
+                webView?.js("var v=document.querySelector('video');if(v){v.currentTime=$target;}")
+            }
+        }
+    }
+    // The site's own player restores its server-side position a moment after
+    // start and can stomp our seek. Re-assert the saved target until playback
+    // is actually past it (max 12 s), then leave it alone.
+    LaunchedEffect(playId, state.position, resumeTarget) {
+        val target = resumeTarget ?: return@LaunchedEffect
+        if (System.currentTimeMillis() - readyAt > 12_000) return@LaunchedEffect
+        if (state.position / 1000.0 < target - 3.0) {
+            webView?.js("var v=document.querySelector('video');if(v){v.currentTime=$target;}")
+        }
+    }
+
+    // Honour the quality setting once the player publishes its levels:
+    // Best picks the tallest rendition, Better ~720p, Good ~480p, Data Saver
+    // the smallest. "Use highest quality on wifi" forces Best.
+    var qualityApplied by remember(playId) { mutableStateOf(false) }
+    LaunchedEffect(playId, state.quality.size, state.ready) {
+        if (qualityApplied || state.quality.isEmpty()) return@LaunchedEffect
+        val wifiBest = AppState.toggles["Use highest quality on wifi"] == true
+        val pref = if (wifiBest) "Best" else (AppState.choices["Streaming quality"] ?: "Better")
+        val levels = state.quality.filter { it.height > 0 }
+        val target = when (pref) {
+            "Best" -> levels.maxByOrNull { it.height }
+            "Better" -> levels.minByOrNull { kotlin.math.abs(it.height - 720) }
+            "Good" -> levels.minByOrNull { kotlin.math.abs(it.height - 480) }
+            "Data Saver" -> levels.minByOrNull { it.height }
+            else -> null
+        }
+        if (target != null) {
+            webView?.js("try{window.jwplayer().setCurrentQuality(${target.index})}catch(e){}")
+            qualityApplied = true
+        }
+    }
+
+    // Persist the position while playing; 2.5 s is fine-grained enough to
+    // resume exactly where the user left, and cheap enough not to churn prefs.
+    LaunchedEffect(title.id, playId, season, episode) {
+        while (true) {
+            delay(2_500)
+            if (state.duration > 0) {
+                val f = (state.position.toFloat() / state.duration).coerceIn(0f, 1f)
+                AppState.setProgress(title.id, f, playId, season, episode)
+            }
+        }
+    }
+    DisposableEffect(title.id, playId) {
+        onDispose {
+            if (state.duration > 0) {
+                val f = (state.position.toFloat() / state.duration).coerceIn(0f, 1f)
+                AppState.setProgress(title.id, f, playId, season, episode)
+            }
+        }
+    }
+
     // Landscape with the bars hidden, same as the site player on a phone.
     LaunchedEffect(Unit) {
         activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -233,7 +335,13 @@ fun PrimeWebPlayer(titleId: String, startSeason: Int, startEpisode: Int, onBack:
             activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
     }
-    BackHandler { onBack() }
+    BackHandler {
+        when {
+            sheet == PlayerSheet.Tracks && tracksPage != TracksPage.Main -> tracksPage = TracksPage.Main
+            sheet != PlayerSheet.None -> sheet = PlayerSheet.None
+            else -> onBack()
+        }
+    }
 
     // Controls fade out while playing; any tap brings them back.
     LaunchedEffect(controls, state.playing, sheet, poke) {
@@ -299,14 +407,41 @@ fun PrimeWebPlayer(titleId: String, startSeason: Int, startEpisode: Int, onBack:
                             )
                         }
                     }
+                    val captionsOn = state.curText >= 0
                     Icon(
-                        Icons.Outlined.Subtitles, "Subtitles", tint = Color.White,
-                        modifier = Modifier.clip(CircleShape).clickable { sheet = PlayerSheet.Tracks }.padding(6.dp).size(24.dp),
+                        if (captionsOn) Icons.Filled.Subtitles else Icons.Outlined.Subtitles,
+                        if (captionsOn) "Subtitles on" else "Subtitles off",
+                        tint = Color.White,
+                        modifier = Modifier.clip(CircleShape).clickable {
+                            if (captionsOn) {
+                                webView?.js("try{window.jwplayer().setCurrentCaptions(-1)}catch(e){}")
+                                state.curText = -1
+                            } else {
+                                val first = state.text.firstOrNull { !it.name.equals("off", true) }
+                                if (first != null) {
+                                    webView?.js("try{window.jwplayer().setCurrentCaptions(${first.index})}catch(e){}")
+                                    state.curText = first.index
+                                } else {
+                                    tracksPage = TracksPage.Subtitles
+                                    sheet = PlayerSheet.Tracks
+                                }
+                            }
+                        }.padding(6.dp).size(24.dp),
                     )
                     Spacer(Modifier.width(12.dp))
+                    Text(
+                        if (state.rate % 1f == 0f) "${state.rate.toInt()}x" else "${state.rate}x",
+                        color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold,
+                        modifier = Modifier.clip(RoundedCornerShape(6.dp))
+                            .clickable { sheet = PlayerSheet.Speed }.padding(horizontal = 6.dp, vertical = 4.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
                     Icon(
                         Icons.Filled.Settings, "Settings", tint = Color.White,
-                        modifier = Modifier.clip(CircleShape).clickable { sheet = PlayerSheet.Speed }.padding(6.dp).size(24.dp),
+                        modifier = Modifier.clip(CircleShape).clickable {
+                            tracksPage = TracksPage.Main
+                            sheet = PlayerSheet.Tracks
+                        }.padding(6.dp).size(24.dp),
                     )
                 }
 
@@ -390,51 +525,36 @@ fun PrimeWebPlayer(titleId: String, startSeason: Int, startEpisode: Int, onBack:
             }
         }
 
-        if (sheet != PlayerSheet.None) {
-            Panel(
-                title = when (sheet) {
-                    PlayerSheet.Speed -> "Playback speed"
-                    PlayerSheet.Tracks -> "Audio & subtitles"
-                    else -> ""
+        when (sheet) {
+            PlayerSheet.Tracks -> PrimeTracksPanel(
+                state = state,
+                page = tracksPage,
+                onPage = { tracksPage = it },
+                onAudio = { idx ->
+                    webView?.js("try{window.jwplayer().setCurrentAudioTrack($idx)}catch(e){}")
+                    state.curAudio = idx
+                    sheet = PlayerSheet.None
+                },
+                onText = { idx ->
+                    webView?.js("try{window.jwplayer().setCurrentCaptions($idx)}catch(e){}")
+                    state.curText = idx
+                    sheet = PlayerSheet.None
                 },
                 onClose = { sheet = PlayerSheet.None },
-            ) {
-                when (sheet) {
-                    PlayerSheet.Speed -> listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f).forEach { s ->
-                        Option(if (s % 1f == 0f) "${s.toInt()}x" else "${s}x", state.rate == s) {
-                            webView?.js(videoJs("v.playbackRate=$s;"))
-                            state.rate = s
-                            sheet = PlayerSheet.None
-                        }
+                modifier = Modifier
+                    .align(if (tracksPage == TracksPage.Main) Alignment.BottomCenter else Alignment.Center)
+                    .padding(bottom = if (tracksPage == TracksPage.Main) 10.dp else 0.dp),
+            )
+            PlayerSheet.Speed -> Panel(title = "Playback speed", onClose = { sheet = PlayerSheet.None }) {
+                listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f).forEach { s ->
+                    Option(if (s % 1f == 0f) "${s.toInt()}x" else "${s}x", state.rate == s) {
+                        webView?.js(videoJs("v.playbackRate=$s;"))
+                        state.rate = s
+                        sheet = PlayerSheet.None
                     }
-                    PlayerSheet.Tracks -> {
-                        Text("Audio", color = SB.TextDim, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
-                        if (state.audio.isEmpty()) Text("Default", color = Color.White, fontSize = 15.sp, modifier = Modifier.padding(vertical = 8.dp))
-                        state.audio.forEach { a ->
-                            Option(a.name, a.index == state.curAudio) {
-                                webView?.js("try{window.jwplayer().setCurrentAudioTrack(${a.index})}catch(e){}")
-                                state.curAudio = a.index
-                                sheet = PlayerSheet.None
-                            }
-                        }
-                        Spacer(Modifier.height(10.dp))
-                        Text("Subtitles", color = SB.TextDim, fontSize = 12.sp)
-                        Option("Off", state.curText < 0) {
-                            webView?.js("try{window.jwplayer().setCurrentCaptions(-1)}catch(e){}")
-                            state.curText = -1
-                            sheet = PlayerSheet.None
-                        }
-                        state.text.filterNot { it.name.equals("off", true) }.forEach { t ->
-                            Option(t.name, t.index == state.curText) {
-                                webView?.js("try{window.jwplayer().setCurrentCaptions(${t.index})}catch(e){}")
-                                state.curText = t.index
-                                sheet = PlayerSheet.None
-                            }
-                        }
-                    }
-                    else -> Unit
                 }
             }
+            else -> Unit
         }
     }
 }
@@ -514,6 +634,14 @@ private fun VideoState.update(json: String) {
             val x = t.optJSONObject(i) ?: continue
             nt += Track(x.optInt("i"), x.optString("name"), x.optString("lang"))
         }
+        val q = o.optJSONArray("quality")
+        val nq = ArrayList<QualityLevel>()
+        if (q != null) for (i in 0 until q.length()) {
+            val x = q.optJSONObject(i) ?: continue
+            nq += QualityLevel(x.optInt("i", i), x.optInt("h", 0), x.optString("label"))
+        }
+        if (nq.size != quality.size) quality = nq
+        curQuality = o.optInt("curQuality", curQuality)
         if (na.size != audio.size) audio = na
         if (nt.size != text.size) text = nt
     } catch (_: Exception) {
@@ -550,6 +678,125 @@ private fun Pill(label: String, primary: Boolean = false, onClick: () -> Unit) {
             .clickable(onClick = onClick)
             .padding(horizontal = 18.dp, vertical = 9.dp),
     )
+}
+
+private enum class TracksPage { Main, Subtitles, Audio }
+
+/**
+ * Prime's Audio & Subtitles panel: a settings list. Each row is icon + label on
+ * the left and the current value + chevron on the right; tapping a row swaps to
+ * the track list for that row.
+ */
+@Composable
+private fun PrimeTracksPanel(
+    state: VideoState,
+    page: TracksPage,
+    onPage: (TracksPage) -> Unit,
+    onAudio: (Int) -> Unit,
+    onText: (Int) -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val audioName = state.audio.firstOrNull { it.index == state.curAudio }?.name ?: "Default"
+    val textName = state.text.firstOrNull { it.index == state.curText }?.name ?: "Off"
+    val onMain = page == TracksPage.Main
+
+    Column(
+        modifier
+            .width(400.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (onMain) Color(0xFF2A2C2F) else Color(0xFF1E1F21))
+            .pointerInput(Unit) { detectTapGestures { } }
+            .then(if (onMain) Modifier else Modifier.height(360.dp))
+            .padding(vertical = 6.dp),
+    ) {
+        if (onMain) {
+            TrackRow(Icons.Outlined.Subtitles, "Subtitles", textName) { onPage(TracksPage.Subtitles) }
+            TrackRow(Icons.Filled.Notifications, "Audio", audioName) { onPage(TracksPage.Audio) }
+            TrackRow(Icons.Filled.RecordVoiceOver, "Audio description", "Not available", enabled = false) {}
+            TrackRow(Icons.Filled.GraphicEq, "Dialogue Boost", "Not available", enabled = false) {}
+        } else {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 8.dp, end = 16.dp, top = 4.dp, bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Icons.Filled.ChevronRight, "Back", tint = Color.White,
+                    modifier = Modifier.clip(CircleShape).clickable { onPage(TracksPage.Main) }
+                        .rotate(180f).padding(6.dp).size(22.dp),
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    if (page == TracksPage.Audio) "Audio" else "Subtitles",
+                    color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold,
+                )
+            }
+            Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp).height(1.dp).background(Color.White.copy(alpha = 0.14f)))
+            val options = if (page == TracksPage.Audio) {
+                if (state.audio.isEmpty()) listOf(-1 to "Default")
+                else state.audio.map { it.index to it.name }
+            } else {
+                listOf(-1 to "Off") + state.text.filterNot { it.name.equals("off", true) }.map { it.index to it.name }
+            }
+            val selected = if (page == TracksPage.Audio) state.curAudio
+            else if (state.curText < 0) -1 else state.curText
+            val enabled = page != TracksPage.Audio || state.audio.isNotEmpty()
+            Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                options.forEach { (index, label) ->
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .clickable(enabled = enabled) {
+                                if (page == TracksPage.Audio) onAudio(index) else onText(index)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(
+                            selected = selected == index,
+                            onClick = {
+                                if (enabled) {
+                                    if (page == TracksPage.Audio) onAudio(index) else onText(index)
+                                }
+                            },
+                            enabled = enabled,
+                            colors = RadioButtonDefaults.colors(
+                                selectedColor = Color(0xFF1F80E0),
+                                unselectedColor = Color(0xFFB9C2CB),
+                            ),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(label, color = Color.White, fontSize = 15.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrackRow(
+    icon: ImageVector,
+    title: String,
+    value: String,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val tint = if (enabled) Color.White else Color.White.copy(alpha = 0.45f)
+    Row(
+        Modifier.fillMaxWidth().clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, null, tint = tint, modifier = Modifier.size(24.dp))
+        Spacer(Modifier.width(16.dp))
+        Text(title, color = tint, fontSize = 15.sp, modifier = Modifier.weight(1f))
+        Text(
+            value, color = tint.copy(alpha = if (enabled) 0.85f else 0.45f),
+            fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 130.dp),
+        )
+        Icon(Icons.Filled.ChevronRight, null, tint = tint, modifier = Modifier.size(18.dp))
+    }
 }
 
 @Composable

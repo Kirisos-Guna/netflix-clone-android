@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -82,7 +83,7 @@ private val dummyLeagues = listOf(
 )
 
 @Composable
-fun ProfileAvatar(size: Dp = 46.dp, name: String = AppState.profile.value) {
+fun ProfileAvatar(size: Dp = 46.dp, name: String = AppState.profileName) {
     val colors = when (name) {
         "Kids" -> listOf(Color(0xFFFFC94A), Color(0xFFE0703A))
         "Family" -> listOf(Color(0xFF8E5CF0), Color(0xFF3E7BFA))
@@ -111,7 +112,7 @@ fun MyStuffScreen(onOpen: (String) -> Unit, onSettings: () -> Unit, onBrowse: ()
                     ProfileAvatar()
                     Spacer(Modifier.width(12.dp))
                     Column {
-                        Text(AppState.profile.value, color = Color.White, fontSize = 19.sp)
+                        Text(AppState.profileName, color = Color.White, fontSize = 19.sp)
                         Text("Switch profiles", color = SB.TextDim, fontSize = 15.sp)
                     }
                 }
@@ -187,8 +188,20 @@ fun UnderlineTabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Unit) {
             Row {
                 tabs.forEachIndexed { i, label ->
                     Text(
-                        label, color = if (i == selected) Color.White else SB.Header, fontSize = 22.sp, fontWeight = FontWeight.Bold,
+                        label,
+                        color = if (i == selected) Color.White else SB.Header,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
                         textAlign = TextAlign.Center,
+                        // Custom system fonts can be much wider than Roboto; step
+                        // the size down instead of breaking "Watchlist" mid-word.
+                        maxLines = 1,
+                        softWrap = false,
+                        autoSize = TextAutoSize.StepBased(
+                            minFontSize = 11.sp,
+                            maxFontSize = 22.sp,
+                            stepSize = 1.sp,
+                        ),
                         modifier = Modifier.width(w).clickable { onSelect(i) }.padding(vertical = 10.dp),
                     )
                 }
@@ -247,30 +260,21 @@ private fun ProfilesSheet(onDismiss: () -> Unit) {
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = SB.Bg) {
         Column(Modifier.navigationBarsPadding().padding(bottom = 16.dp)) {
             Text("Who's watching?", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold, modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp))
-            AppState.profiles.forEach { p ->
+            val profiles = com.netflix.app.data.Repository.profiles
+            val currentId = com.netflix.app.data.AppState.profile.value?.id
+            profiles.forEach { p ->
                 Row(
-                    Modifier.fillMaxWidth().clickable { AppState.profile.value = p; onDismiss() }.padding(horizontal = 24.dp, vertical = 12.dp),
+                    Modifier.fillMaxWidth().clickable {
+                        com.netflix.app.data.AppState.selectProfile(p)
+                        onDismiss()
+                    }.padding(horizontal = 24.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    ProfileAvatar(44.dp, p)
+                    ProfileAvatar(44.dp, p.name)
                     Spacer(Modifier.width(16.dp))
-                    Text(p, color = Color.White, fontSize = 18.sp, modifier = Modifier.weight(1f))
-                    if (p == AppState.profile.value) Icon(Icons.Filled.Check, null, tint = SB.Accent)
+                    Text(p.name, color = Color.White, fontSize = 18.sp, modifier = Modifier.weight(1f))
+                    if (p.id == currentId) Icon(Icons.Filled.Check, null, tint = SB.Accent)
                 }
-            }
-            Row(
-                Modifier.fillMaxWidth().clickable {
-                    val name = "Profile ${AppState.profiles.size + 1}"
-                    AppState.profiles.add(name)
-                    Toast.makeText(ctx, "$name added", Toast.LENGTH_SHORT).show()
-                }.padding(horizontal = 24.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(Modifier.size(44.dp).clip(CircleShape).border(1.dp, SB.Outline, CircleShape), contentAlignment = Alignment.Center) {
-                    Icon(Icons.Filled.Add, null, tint = Color.White)
-                }
-                Spacer(Modifier.width(16.dp))
-                Text("Add profile", color = Color.White, fontSize = 18.sp)
             }
         }
     }

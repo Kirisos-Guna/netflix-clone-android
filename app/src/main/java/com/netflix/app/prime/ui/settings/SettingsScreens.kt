@@ -32,6 +32,8 @@ import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -58,10 +60,12 @@ import com.netflix.app.prime.ui.theme.SB
 /** Options for each choice setting, with an optional description shown after the value. */
 private val options: Map<String, List<Pair<String, String?>>> = mapOf(
     "Streaming quality" to listOf(
-        "Good" to "Uses less data", "Better" to "Use highest quality when on wifi",
-        "Best" to "Highest quality on any network", "Data saver" to "Lowest data use",
+        "Best" to "0.54 GB/hr", "Better" to "0.30 GB/hr",
+        "Good" to "0.23 GB/hr", "Data Saver" to "0.13 GB/hr",
     ),
-    "Download quality" to listOf("Good" to null, "Better" to null, "Best" to null, "Data saver" to null),
+    "Download quality" to listOf(
+        "Best" to null, "Better" to null, "Good" to null, "Data Saver" to null, "Always ask" to null,
+    ),
     "Download audio language" to listOf("Original language only" to null, "All available languages" to null),
     "Auto Downloads" to listOf("On" to null, "Off" to null),
     "Cast data usage" to listOf("Unlimited" to null, "Limited" to null),
@@ -101,13 +105,13 @@ fun SettingsScreen(onBack: () -> Unit, onPage: (String) -> Unit) {
 }
 
 @Composable
-fun SettingsSubScreen(page: String, onBack: () -> Unit) {
+fun SettingsSubScreen(page: String, onBack: () -> Unit, onPage: (String) -> Unit = {}) {
     val ctx = LocalContext.current
     var dialog by remember { mutableStateOf<String?>(null) }
     when (page) {
         "stream" -> SettingsPage("Stream & download", onBack) {
-            item { NavRow("Streaming quality", choiceSubtitle("Streaming quality")) { dialog = "Streaming quality" } }
-            item { NavRow("Download quality", choiceSubtitle("Download quality")) { dialog = "Download quality" } }
+            item { NavRow("Streaming quality", choiceSubtitle("Streaming quality")) { onPage("streaming-quality") } }
+            item { NavRow("Download quality", choiceSubtitle("Download quality")) { onPage("download-quality") } }
             item {
                 val n = AppState.downloads.size
                 NavRow("Manage downloads by device", if (n == 0) "You have no devices with downloads" else "This phone · $n downloads") {
@@ -120,6 +124,32 @@ fun SettingsSubScreen(page: String, onBack: () -> Unit) {
             listOf("Download on wifi only", "Stream on wifi only", "Notify when watching on mobile data", "Use hardware acceleration")
                 .forEach { k -> item { ToggleRow(k) } }
         }
+        "streaming-quality" -> QualityPage(
+            title = "Streaming quality",
+            intro = "This setting applies only to this device. Estimated data amounts are shown.",
+            key = "Streaming quality",
+            options = listOf(
+                "Best" to "0.54 GB/hr",
+                "Better" to "0.30 GB/hr",
+                "Good" to "0.23 GB/hr",
+                "Data Saver" to "0.13 GB/hr",
+            ),
+            onBack = onBack,
+            footer = { ToggleRow("Use highest quality on wifi") },
+        )
+        "download-quality" -> QualityPage(
+            title = "Download quality",
+            intro = null,
+            key = "Download quality",
+            options = listOf(
+                "Best" to "1 hour of video uses about 0.54 GB of data and storage",
+                "Better" to "1 hour of video uses about 0.30 GB of data and storage",
+                "Good" to "1 hour of video uses about 0.23 GB of data and storage",
+                "Data Saver" to "1 hour of video uses about 0.13 GB of data and storage",
+                "Always ask" to "Select quality for every download",
+            ),
+            onBack = onBack,
+        )
         "sports" -> SettingsPage("Sports", onBack) {
             item { ToggleRow("Show live scores") }
             item { ToggleRow("Hide spoilers") }
@@ -130,22 +160,36 @@ fun SettingsSubScreen(page: String, onBack: () -> Unit) {
             item { InfoText("Restrictions apply to this device only. Titles above the chosen rating ask for a PIN (demo).") }
         }
         "profiles" -> SettingsPage("Manage profiles", onBack) {
-            AppState.profiles.toList().forEach { p ->
-                item(key = p) {
+            val profiles = com.netflix.app.data.Repository.profiles
+            val currentId = com.netflix.app.data.AppState.profile.value?.id
+            profiles.toList().forEach { p ->
+                item(key = p.id) {
                     Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        ProfileAvatar(44.dp, p)
+                        ProfileAvatar(44.dp, p.name)
                         Spacer(Modifier.width(16.dp))
-                        Text(p, color = Color.White, fontSize = 18.sp, modifier = Modifier.weight(1f))
-                        if (p == AppState.profile.value) Text("Current", color = SB.TextDim, fontSize = 14.sp)
+                        Text(p.name, color = Color.White, fontSize = 18.sp, modifier = Modifier.weight(1f))
+                        if (p.id == currentId) Text("Current", color = SB.TextDim, fontSize = 14.sp)
                         else Icon(
                             Icons.Filled.Delete, "Delete profile", tint = SB.TextDim,
-                            modifier = Modifier.clip(CircleShape).clickable { AppState.profiles.remove(p) }.padding(6.dp),
+                            modifier = Modifier.clip(CircleShape).clickable {
+                                com.netflix.app.data.Repository.deleteProfile(p.id)
+                            }.padding(6.dp),
                         )
                     }
                 }
             }
             item {
-                WhiteButton("Add profile") { AppState.profiles.add("Profile ${AppState.profiles.size + 1}") }
+                WhiteButton("Add profile") {
+                    val n = profiles.size + 1
+                    com.netflix.app.data.Repository.upsertProfile(
+                        com.netflix.app.data.Profile(
+                            id = "p" + System.currentTimeMillis(),
+                            name = "Profile $n",
+                            color = Color(0xFF2B7BF5),
+                            face = n % 4,
+                        ),
+                    )
+                }
             }
         }
         "devices" -> SettingsPage("Registered devices", onBack) {
@@ -154,7 +198,7 @@ fun SettingsSubScreen(page: String, onBack: () -> Unit) {
             item { InfoText("Devices are dummy data for this demo.") }
         }
         "account" -> SettingsPage("My Account", onBack) {
-            item { NavRow("Name", AppState.profile.value) {} }
+            item { NavRow("Name", AppState.profileName) {} }
             item { NavRow("Email", "guest@example.com") {} }
             item { NavRow("Plan", "Prime Standard (demo)") {} }
             item { WhiteButton("Sign out") { Toast.makeText(ctx, "No account in this demo", Toast.LENGTH_SHORT).show() } }
@@ -199,6 +243,72 @@ fun SettingsSubScreen(page: String, onBack: () -> Unit) {
     dialog?.let { ChoiceDialog(it) { dialog = null } }
 }
 
+/** Radio list page used by Streaming / Download quality, as on the site. */
+@Composable
+private fun QualityPage(
+    title: String,
+    intro: String?,
+    key: String,
+    options: List<Pair<String, String>>,
+    onBack: () -> Unit,
+    footer: (@Composable () -> Unit)? = null,
+) {
+    BackHandler(onBack = onBack)
+    val selected = AppState.choices[key]
+    LazyColumn(Modifier.fillMaxSize().background(SB.Bg).statusBarsPadding(), contentPadding = PaddingValues(bottom = 24.dp)) {
+        item {
+            Row(Modifier.padding(horizontal = 12.dp).padding(top = 16.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Back", tint = Color.White,
+                    modifier = Modifier.clip(CircleShape).clickable(onClick = onBack).padding(4.dp).size(34.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(title, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+            }
+        }
+        if (intro != null) {
+            item {
+                Text(
+                    intro, color = SB.TextDim, fontSize = 14.sp, lineHeight = 19.sp,
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 6.dp),
+                )
+            }
+        }
+        items(options.size) { i ->
+            val (label, desc) = options[i]
+            Column(
+                Modifier.fillMaxWidth()
+                    .clickable { AppState.setChoice(key, label) }
+                    .padding(horizontal = 24.dp, vertical = 11.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    RadioButton(
+                        selected = selected == label,
+                        onClick = { AppState.setChoice(key, label) },
+                        colors = RadioButtonDefaults.colors(
+                            selectedColor = SB.Accent,
+                            unselectedColor = Color(0xFFC7CDD4),
+                        ),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(label, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Text(
+                    desc, color = SB.TextDim, fontSize = 14.sp, lineHeight = 19.sp,
+                    modifier = Modifier.padding(start = 48.dp),
+                )
+            }
+            RowDivider()
+        }
+        if (footer != null) {
+            item {
+                Spacer(Modifier.height(8.dp))
+                footer()
+            }
+        }
+    }
+}
+
 @Composable
 private fun SettingsPage(title: String, onBack: () -> Unit, content: LazyListScope.() -> Unit) {
     BackHandler(onBack = onBack)
@@ -234,11 +344,11 @@ private fun NavRow(title: String, subtitle: String? = null, onClick: () -> Unit)
 @Composable
 private fun ToggleRow(key: String) {
     val on = AppState.toggles[key] == true
-    Column(Modifier.fillMaxWidth().clickable { AppState.toggles[key] = !on }) {
+    Column(Modifier.fillMaxWidth().clickable { AppState.setToggle(key, !on) }) {
         Row(Modifier.padding(horizontal = 24.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(key, color = Color.White, fontSize = 19.sp, modifier = Modifier.weight(1f))
             Switch(
-                checked = on, onCheckedChange = { AppState.toggles[key] = it },
+                checked = on, onCheckedChange = { AppState.setToggle(key, it) },
                 colors = SwitchDefaults.colors(
                     checkedThumbColor = Color.White, checkedTrackColor = SB.Accent, checkedBorderColor = SB.Accent,
                     uncheckedThumbColor = Color(0xFFE6E6E6), uncheckedTrackColor = SB.Surface2, uncheckedBorderColor = SB.Surface2,
@@ -305,7 +415,7 @@ private fun ChoiceDialog(key: String, onDismiss: () -> Unit) {
                 opts.forEach { (o, desc) ->
                     val on = AppState.choices[key] == o
                     Row(
-                        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { AppState.choices[key] = o; onDismiss() }
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { AppState.setChoice(key, o); onDismiss() }
                             .padding(vertical = 12.dp, horizontal = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {

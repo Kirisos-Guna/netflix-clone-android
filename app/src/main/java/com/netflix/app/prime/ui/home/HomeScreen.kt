@@ -41,7 +41,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.netflix.app.prime.data.AppState
+import com.netflix.app.prime.data.Kind
 import com.netflix.app.prime.data.PrimeRepo
+import com.netflix.app.prime.data.Rail
+import com.netflix.app.prime.data.RailStyle
 import com.netflix.app.prime.data.Title
 import com.netflix.app.prime.ui.components.BannerArt
 import com.netflix.app.prime.ui.components.BrandMark
@@ -72,6 +76,24 @@ fun HomeScreen(onOpen: (String) -> Unit, onPlay: (String) -> Unit, onRestart: (S
         else n.contains("series") || n.contains("tv") || n.contains("show")
     }.ifEmpty { allRails }
     val hero = PrimeRepo.hero
+
+    // Resume row, built from saved positions and ordered by most recent.
+    val resumeRail = AppState.progress.entries
+        .sortedByDescending { it.value.updatedAt }
+        .take(12)
+        .mapNotNull { (id, pr) ->
+            val t = PrimeRepo.byId(id) ?: PrimeRepo.titleOrStub(id)
+            t.copy(
+                progress = pr.fraction,
+                resumeSeason = pr.season,
+                resumeEpisode = pr.episode,
+                kind = if (pr.season > 0) Kind.Series else t.kind,
+            )
+        }
+    val shownRails = buildList {
+        if (resumeRail.isNotEmpty()) add(Rail("Continue watching", RailStyle.Continue, resumeRail))
+        addAll(rails)
+    }
 
     LazyColumn(
         Modifier.fillMaxSize().background(SB.Bg),
@@ -113,7 +135,7 @@ fun HomeScreen(onOpen: (String) -> Unit, onPlay: (String) -> Unit, onRestart: (S
             }
         } else {
             if (hero.isNotEmpty()) item(key = "hero") { HeroCarousel(hero, onOpen) }
-            items(rails, key = { it.title }) { RailView(it, onOpen, onPlay, onRestart) }
+            items(shownRails, key = { it.title }) { RailView(it, onOpen, onPlay, onRestart) }
         }
     }
 }
