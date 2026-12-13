@@ -227,6 +227,55 @@ object NetMirrorApi {
         parsePost(id, JSONObject(apiGet("$base/newtv/post.php?id=$id", apiHeaders(ott))))
     }
 
+    // --------------------------------------------------------------- title names
+    //
+    // `post.php` is a metadata read, not a stream: a burst of 20 concurrent
+    // calls answers in under a second and none of them 429s. Feeding those
+    // through the stream pacer (260 ms global gap) is what left a rail saying
+    // "Untitled" for five seconds, so names get their own small gate.
+
+    private val nameSlots = Semaphore(6)
+
+    /**
+     * Titles for a list of post ids, in parallel. Unknown ids are simply absent;
+     * [onName] fires as each one lands so a rail can paint rows while the rest
+     * of the batch is still in flight.
+     */
+    suspend fun names(
+        ids: List<String>,
+        ott: String = "nf",
+        onName: ((String, String) -> Unit)? = null,
+    ): Map<String, String> {
+        if (ids.isEmpty()) return emptyMap()
+        val base = baseUrl()
+        return coroutineScope {
+            ids.distinct().map { id ->
+                async(Dispatchers.IO) {
+                    nameSlots.withPermit { fetchName("$base/newtv/post.php?id=$id", ott) }
+                        ?.also { onName?.invoke(id, it) }
+                        ?.let { id to it }
+                }
+            }.awaitAll().filterNotNull().toMap()
+        }
+    }
+
+    private suspend fun fetchName(url: String, ott: String): String? {
+        repeat(2) { attempt ->
+            try {
+                val json = JSONObject(get(url, apiHeaders(ott)))
+                return json.optString("title").trim().ifBlank { null }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: NetException) {
+                if (e.code != 0 && e.code != 403 && e.code != 429 && e.code != 503) return null
+                delay(1_200L * (attempt + 1))
+            } catch (e: Exception) {
+                return null
+            }
+        }
+        return null
+    }
+
     private fun parsePost(id: String, json: JSONObject): Post {
         val details = LinkedHashMap<String, String>()
         json.optJSONArray("moredetails")?.let { arr ->

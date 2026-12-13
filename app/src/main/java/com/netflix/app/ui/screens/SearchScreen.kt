@@ -6,6 +6,11 @@ import android.speech.RecognizerIntent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -15,6 +20,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -162,8 +168,23 @@ fun SearchScreen(nav: Nav) {
                 )
             }
             q.isBlank() -> {
-                val recommended = Repository.rows.firstOrNull { it.title == "Top Searches" }?.items
-                    ?.takeIf { it.isNotEmpty() } ?: Repository.catalog.take(20)
+                // The feed carries ids only. Rows are built from resolved names
+                // and nothing else, so a placeholder can never be painted; the
+                // gaps are skeletons until the name batch lands.
+                val ids = (Repository.rows.firstOrNull { it.title == "Top Searches" }?.items
+                    ?.map { it.id }?.takeIf { it.isNotEmpty() }
+                    ?: Repository.catalog.take(20).map { it.id })
+                val cards = remember { mutableStateMapOf<String, Title>() }
+                var finished by remember { mutableStateOf(false) }
+                var reload by remember { mutableIntStateOf(0) }
+                LaunchedEffect(ids, reload) {
+                    finished = false
+                    cards.clear()
+                    Repository.resolveNames(ids) { id, name ->
+                        cards[id] = Repository.stubTitle(id, name)
+                    }
+                    finished = true
+                }
                 Text(
                     "Recommended Shows & Movies",
                     color = Color.White,
@@ -171,8 +192,38 @@ fun SearchScreen(nav: Nav) {
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.padding(start = 16.dp, top = 18.dp, bottom = 8.dp),
                 )
-                LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 110.dp)) {
-                    items(recommended, key = { it.id }) { t -> SearchRow(t, nav) }
+                when {
+                    finished && cards.isEmpty() -> Column(
+                        Modifier.fillMaxWidth().padding(top = 40.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text(
+                            "Couldn't load recommendations.",
+                            color = FxColors.TextSecondary,
+                            fontSize = 14.sp,
+                        )
+                        Spacer(Modifier.height(14.dp))
+                        Text(
+                            "Retry",
+                            color = Color.Black,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.clip(CircleShape).background(Color.White)
+                                .clickable { reload++ }
+                                .padding(horizontal = 28.dp, vertical = 10.dp),
+                        )
+                    }
+                    else -> {
+                        val shown = if (finished) ids.filter { cards.containsKey(it) } else ids
+                        LazyColumn(
+                            Modifier.weight(1f),
+                            contentPadding = PaddingValues(bottom = 110.dp),
+                        ) {
+                            items(shown, key = { it }) { id ->
+                                val card = cards[id]
+                                if (card != null) SearchRow(card, nav) else SkeletonRow()
+                            }
+                        }
+                    }
                 }
             }
             results.isEmpty() -> Column(
@@ -202,6 +253,33 @@ fun SearchScreen(nav: Nav) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SkeletonRow() {
+    val pulse = rememberInfiniteTransition(label = "skeleton")
+        .animateFloat(
+            initialValue = 0.4f,
+            targetValue = 0.9f,
+            animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse),
+            label = "alpha",
+        ).value
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.width(132.dp).aspectRatio(16f / 9f)
+                .clip(RoundedCornerShape(4.dp))
+                .background(Color.White.copy(alpha = 0.06f + 0.06f * pulse)),
+        )
+        Spacer(Modifier.width(16.dp))
+        Box(
+            Modifier.height(16.dp).fillMaxWidth(0.52f)
+                .clip(RoundedCornerShape(3.dp))
+                .background(Color.White.copy(alpha = 0.06f + 0.06f * pulse)),
+        )
     }
 }
 

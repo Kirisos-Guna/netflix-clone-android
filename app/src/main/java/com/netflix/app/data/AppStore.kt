@@ -25,6 +25,8 @@ object AppStore {
     private const val KEY_PROFILE = "last_profile"
     private const val KEY_HOME_CACHE = "home_cache"
     private const val KEY_PROFILES = "profiles"
+    private const val KEY_TITLE_NAMES = "title_names"
+    private const val MAX_TITLE_NAMES = 1_500
 
     private fun key(kind: String, profileId: String) = "$kind.$profileId"
 
@@ -65,6 +67,30 @@ object AppStore {
 
     fun setProfilesJson(json: String) {
         prefs?.edit { putString(KEY_PROFILES, json) }
+    }
+
+    /**
+     * Post id → title name, written by [Repository] once a name is resolved.
+     * Bounded on write: it is a cache, and a stale tail costs only a refetch.
+     */
+    fun titleNames(): Map<String, String> {
+        val raw = prefs?.getString(KEY_TITLE_NAMES, null) ?: return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            buildMap {
+                obj.keys().forEach { id ->
+                    val name = obj.optString(id)
+                    if (name.isNotBlank()) put(id, name)
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    fun setTitleNames(values: Map<String, String>) {
+        val obj = JSONObject()
+        values.entries.toList().takeLast(MAX_TITLE_NAMES)
+            .forEach { (id, name) -> obj.put(id, name) }
+        prefs?.edit { putString(KEY_TITLE_NAMES, obj.toString()) }
     }
 
     // ----------------------------------------------------------------- my list

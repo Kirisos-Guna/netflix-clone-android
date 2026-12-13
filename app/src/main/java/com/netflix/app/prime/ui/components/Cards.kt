@@ -74,7 +74,7 @@ fun RailView(rail: Rail, onOpen: (String) -> Unit, onPlay: (String) -> Unit, onR
             itemsIndexed(items, key = { _, t -> t.id }) { i, t ->
                 when (rail.style) {
                     RailStyle.Landscape -> LandscapeCard(t) { onOpen(t.id) }
-                    RailStyle.Portrait -> PortraitCard(t) { onOpen(t.id) }
+                    RailStyle.Portrait -> PortraitCard(t, width = 104.dp) { onOpen(t.id) }
                     RailStyle.Top10 -> Top10Card(i + 1, t) { onOpen(t.id) }
                     RailStyle.Continue -> ContinueCard(t, onMore = { sheetFor = t }, onPlay = { onPlay(t.id) })
                 }
@@ -153,7 +153,10 @@ fun ContinueCard(t: Title, onMore: () -> Unit, onPlay: () -> Unit) {
     val left = (total * (1 - p)).toInt().coerceAtLeast(0)
     Column(Modifier.width(220.dp)) {
         PosterArt(
-            t, Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(CardShape).clickable(onClick = onPlay),
+            // Continue cards stay 16:9, so use the site's landscape still rather
+            // than the portrait key art used by the poster rails.
+            t.copy(poster = com.netflix.app.prime.data.PrimeSite.poster(t.id)),
+            Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(CardShape).clickable(onClick = onPlay),
             titleSize = 22.sp, tag = t.tag, titlePos = TitlePos.CenterStart,
         )
         Spacer(Modifier.height(6.dp))

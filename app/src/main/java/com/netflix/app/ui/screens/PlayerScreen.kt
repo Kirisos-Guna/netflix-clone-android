@@ -86,11 +86,22 @@ private class SiteBridge(private val handler: Handler, private val sink: (String
 
 private const val PLAYER_HOST = "https://net52.cc"
 
+/**
+ * The site rotates its player host (net52.cc today, net89.cc next): a minted
+ * URL on net52 answers with a redirect to the live host. Treat any /play.php
+ * page that is not the net11 site itself as the player page.
+ */
+private fun isPlayerPage(url: String): Boolean =
+    url.contains("/play.php") && !url.contains("net11.cc")
+
 private const val HIDE_CONTROLS_JS = """
 (function(){
   try{
     var st=document.createElement('style');
-    st.textContent='video{width:100%!important;height:100%!important;object-fit:contain!important;background:#000;} .jw-controls,.jw-logo,.jw-title,.jw-display,.jw-watermark,.jw-overlays,.jw-ad,.jw-preview,.jw-logo-top-left,.jw-pip-container{display:none!important;visibility:hidden!important;}';
+    // Keep .jw-overlays: it hosts the site's caption renderer. Only the player
+    // chrome is hidden; captions keep the site's font/size with no black box.
+    st.textContent='video{width:100%!important;height:100%!important;object-fit:contain!important;background:#000;} .jw-controls,.jw-logo,.jw-title,.jw-display,.jw-watermark,.jw-ad,.jw-preview,.jw-logo-top-left,.jw-pip-container{display:none!important;visibility:hidden!important;}'+
+      '.jw-text-track-cue,.jw-text-track-display,.jw-captions-text,.jw-captions-window{background:transparent!important;background-color:transparent!important;text-shadow:0 0 5px rgba(0,0,0,.95),0 2px 3px rgba(0,0,0,.95)!important;}';
     (document.head||document.documentElement).appendChild(st);
   }catch(e){}
 })()
@@ -950,7 +961,7 @@ internal fun HiddenPlayer(
                 done = true
                 onLoginRequired()
             }
-            if (wv != null && url.startsWith(PLAYER_HOST) && now - mutedAt > 3000) {
+            if (wv != null && isPlayerPage(url) && now - mutedAt > 3000) {
                 mutedAt = now
                 if (!siteControls) wv.evaluateJavascript(HIDE_CONTROLS_JS, null)
                 wv.evaluateJavascript(POLL_JS, null)
@@ -961,7 +972,7 @@ internal fun HiddenPlayer(
             if (mintIssued && h == null && now - mintedAt > 12_000 && !done) {
                 mintIssued = false
             }
-            if (url.startsWith("$PLAYER_HOST/play.php") && h == null) {
+            if (isPlayerPage(url) && h == null) {
                 val token = url.substringAfter("&in=", "").substringBefore("&")
                 if (token.isNotBlank()) h = token
             }
@@ -1013,7 +1024,7 @@ internal fun HiddenPlayer(
                         url?.let { pageUrl = it }
                         CookieManager.getInstance().flush()
                         if (done) return
-                        if (url?.startsWith("$PLAYER_HOST/play.php") == true) {
+                        if (url != null && isPlayerPage(url)) {
                             val token = url.substringAfter("&in=", "").substringBefore("&")
                             if (token.isNotBlank()) h = token
                             if (!siteControls) view.evaluateJavascript(HIDE_CONTROLS_JS, null)

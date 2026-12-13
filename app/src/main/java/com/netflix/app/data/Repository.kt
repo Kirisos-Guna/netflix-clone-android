@@ -7,9 +7,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import com.netflix.app.util.runCatchingCancellable
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
@@ -36,6 +40,7 @@ object Repository {
     )
 
     fun loadProfiles() {
+        loadNames()
         val raw = AppStore.profilesJson()
         if (raw == null) {
             // Fresh install: no profiles until the operator creates one. An upgraded
@@ -116,6 +121,14 @@ object Repository {
     private val detailed = mutableSetOf<String>()
     private val rowMap = LinkedHashMap<String, Row>()
     private val loadMutex = Mutex()
+
+    /**
+     * Post id → title name, persisted. The home feed only carries ids, so this
+     * is what lets a rail paint real names on the first frame instead of a
+     * placeholder that has to be corrected after the detail calls come back.
+     */
+    private val names = LinkedHashMap<String, String>()
+    private val namesScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /** Rows currently rendered by Home / New & Hot. */
     val rows = mutableStateListOf<Row>()
@@ -215,7 +228,7 @@ object Repository {
                         else {
                             val title = (known ?: Title(
                                 id = id,
-                                name = "",
+                                name = names[id].orEmpty(),
                                 type = TitleType.MOVIE,
                                 year = 0,
                                 maturity = "",
@@ -237,131 +250,22 @@ object Repository {
                 publish()
                 loaded.value = true
                 saveHomeCache()
+                // The ids are known now; resolve their names in the background so
+                // Search / My List never have to paint a placeholder.
+                val warm = rowMap["Top Searches"]?.items?.map { it.id }
+                    ?.takeIf { it.isNotEmpty() } ?: rows.firstOrNull()?.items?.take(20)?.map { it.id }
+                warmNames(warm.orEmpty())
                 return
             }
-            fromWebHome = false
-
-            // Keep any cached rows on screen until the first network batch is
-            // ready; clearing here made the feed visibly blink back to a spinner.
-            val feed = NetMirrorApi.search("")
-            // First paint: the feed's own hits already carry ids, titles and image
-            // paths. Publish them immediately so cold start is one request, then
-            // upgrade the same ids with post.php details.
-            if (rows.isEmpty() && feed.hits.isNotEmpty()) {
-                val provisional = feed.hits.take(24).map { hit ->
-                    Title(
-                        id = hit.id,
-                        name = hit.title.ifBlank { "Untitled" },
-                        type = TitleType.MOVIE,
-                        year = 0,
-                        maturity = "",
-                        synopsis = "",
-                        genres = emptyList(),
-                        cast = emptyList(),
-                        creators = "",
-                        poster = NetMirrorApi.poster(hit.id, feed.origin),
-                        backdrop = NetMirrorApi.backdrop(hit.id, feed.origin),
-                        matchPct = 90,
-                    ).also { cache[it.id] = it; origins[it.id] = feed.origin }
-                }
-                rowMap.clear()
-                rows.clear()
-                rowMap["Continue Watching"] = Row("Continue Watching", emptyList(), RowStyle.CONTINUE)
-                rowMap["Top Searches"] = Row("Top Searches", provisional)
-                rowMap["Top 10 Today"] = Row("Top 10 Today", provisional.take(10), RowStyle.TOP10)
-                publish()
-            }
-            val topPosts = NetMirrorApi.posts(feed.hits.take(12).map { it.id })
-            val top = topPosts.mapIndexed { index, post ->
-                cacheTitle(post, if (index < 10) index + 1 else null)
-            }
-            if (top.isEmpty()) throw NetMirrorApi.NetException("NetMirror returned no titles")
-
-            val continueIds = AppState.progress.keys.filter { it !in cache }.take(8)
-            if (continueIds.isNotEmpty()) {
-                NetMirrorApi.posts(continueIds).forEach { cacheTitle(it) }
-            }
-
+            // No website rows means no home. The old API-built feed is gone on
+            // purpose: it showed a different catalogue and different artwork.
             rowMap.clear()
             rows.clear()
-            rowMap["Continue Watching"] = Row("Continue Watching", emptyList(), RowStyle.CONTINUE)
-            rowMap["Top Searches"] = Row("Top Searches", top)
-            rowMap["Top 10 Today"] = Row("Top 10 Today", top.take(10), RowStyle.TOP10)
             publish()
-
-            val series = top.filter { it.type == TitleType.SERIES }
-            val movies = top.filter { it.type == TitleType.MOVIE }
-            if (series.isNotEmpty()) rowMap["Popular Series"] = Row("Popular Series", series)
-            if (movies.isNotEmpty()) rowMap["Popular Movies"] = Row("Popular Movies", movies)
-            rowMap["New Releases"] = Row("New Releases", top.sortedByDescending { it.year }.take(12))
-            publish()
-
-            // Enrich the feed with search-driven rows so each rail is long and varied.
-            // Starts are paced globally by NetMirrorApi, but running them together
-            // overlaps the response wait instead of serializing ten round trips.
-            val searchRows = listOf(
-                "Trending Now" to ("top" to TitleType.MOVIE),
-                "Comedy" to ("comedy" to TitleType.MOVIE),
-                "Crime & Suspense" to ("crime" to TitleType.MOVIE),
-                "Romance" to ("romance" to TitleType.MOVIE),
-                "Action & Adventure" to ("adventure" to TitleType.MOVIE),
-                "Family & Kids" to ("family" to TitleType.MOVIE),
-                "Horror & Mystery" to ("mystery" to TitleType.MOVIE),
-                "Tamil & Telugu Hits" to ("tamil" to TitleType.MOVIE),
-                "Series to Binge" to ("series" to TitleType.SERIES),
-                "Hollywood Hits" to ("hollywood" to TitleType.MOVIE),
-            )
-            coroutineScope {
-                searchRows.map { (name, spec) ->
-                    async {
-                        val (query, type) = spec
-                        runCatchingCancellable {
-                            val res = NetMirrorApi.search(query)
-                            val rowGenre = when (name) {
-                                "Comedy" -> "Comedy"
-                                "Crime & Suspense" -> "Crime"
-                                "Romance" -> "Romance"
-                                "Action & Adventure" -> "Action"
-                                "Family & Kids" -> "Family"
-                                "Horror & Mystery" -> "Horror"
-                                "Tamil & Telugu Hits" -> "Tamil"
-                                else -> null
-                            }
-                            val items = res.hits.map { h ->
-                                // A bare search hit must never replace a title we already
-                                // have details for: that downgraded series to movies and
-                                // wiped genres/synopsis.
-                                cache[h.id]?.takeIf { h.id in detailed } ?: Title(
-                                    id = h.id,
-                                    name = h.title.ifBlank { "Untitled" },
-                                    type = type,
-                                    year = 0,
-                                    maturity = "",
-                                    synopsis = "",
-                                    genres = if (rowGenre != null) listOf(rowGenre) else emptyList(),
-                                    cast = emptyList(),
-                                    creators = "",
-                                    poster = NetMirrorApi.poster(h.id, res.origin),
-                                    backdrop = NetMirrorApi.backdrop(h.id, res.origin),
-                                    matchPct = 90,
-                                ).also { cache[it.id] = it; origins[it.id] = res.origin }
-                            }.distinctBy { it.id }.take(24)
-                            name to items
-                        }.getOrNull()?.let { (name, items) ->
-                            // Publish each row as it finishes instead of waiting for the
-                            // slowest search: the feed fills in while the rest are still
-                            // in flight.
-                            if (items.isNotEmpty()) {
-                                rowMap[name] = Row(name, items)
-                                publish()
-                            }
-                        }
-                    }
-                }.awaitAll()
-            }
-
-            loaded.value = true
-            saveHomeCache()
+            fromWebHome = false
+            loaded.value = false
+            error.value = "Couldn't load the NetMirror home from the site. Check the connection and tap Retry."
+            return
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -424,7 +328,7 @@ object Repository {
         }
         return Title(
             id = id,
-            name = o.optString("name").ifBlank { "Untitled" },
+            name = o.optString("name").takeUnless { it == "Untitled" }.orEmpty(),
             type = runCatching { TitleType.valueOf(o.optString("type")) }
                 .getOrDefault(TitleType.MOVIE),
             year = o.optInt("year", 0),
@@ -466,6 +370,11 @@ object Repository {
 
     private fun restoreHomeCache() {
         fromWebHome = AppStore.homeFromWeb()
+        // A cache written by the old API feed is dropped instead of shown.
+        if (!fromWebHome) {
+            AppStore.setHomeCache("")
+            return
+        }
         val raw = AppStore.homeCache() ?: return
         val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return
         if (arr.length() == 0) return
@@ -509,6 +418,83 @@ object Repository {
         origins[id] = post.origin
         detailed += id
         return title
+    }
+
+    // ------------------------------------------------------------------- names
+
+    private fun loadNames() {
+        if (names.isNotEmpty()) return
+        names.putAll(AppStore.titleNames())
+    }
+
+    /** Cached name for an id, or null when it has never been resolved. */
+    fun nameOf(id: String): String? =
+        names[id] ?: cache[id]?.name?.takeIf { it.isNotBlank() && it != "Untitled" }
+
+    fun knownNames(ids: List<String>): Map<String, String> =
+        ids.distinct().mapNotNull { id -> nameOf(id)?.let { id to it } }.toMap()
+
+    /** One parallel metadata burst; results are kept in memory and on disk. */
+    suspend fun fetchNames(
+        ids: List<String>,
+        onName: ((String, String) -> Unit)? = null,
+    ): Map<String, String> {
+        if (ids.isEmpty()) return emptyMap()
+        val got = NetMirrorApi.names(ids) { id, name ->
+            names[id] = name
+            cache[id] = cache[id]?.copy(name = name) ?: stubTitle(id, name)
+            onName?.invoke(id, name)
+            // A caller that leaves mid-batch keeps what already resolved
+            // instead of paying for it again on the next visit.
+            AppStore.setTitleNames(names)
+        }
+        if (got.isNotEmpty()) AppStore.setTitleNames(names)
+        return got
+    }
+
+    /** Cached first, network for the rest. Never returns a placeholder name. */
+    suspend fun resolveNames(
+        ids: List<String>,
+        onName: ((String, String) -> Unit)? = null,
+    ): Map<String, String> {
+        val out = HashMap<String, String>()
+        val missing = ArrayList<String>()
+        for (id in ids.distinct()) {
+            val known = nameOf(id)
+            if (known != null) {
+                out[id] = known
+                onName?.invoke(id, known)
+            } else {
+                missing += id
+            }
+        }
+        if (missing.isNotEmpty()) out.putAll(fetchNames(missing, onName))
+        return out
+    }
+
+    /** Warms names in the background so a rail is already labelled when opened. */
+    fun warmNames(ids: List<String>) {
+        if (ids.isEmpty()) return
+        namesScope.launch { runCatching { resolveNames(ids) } }
+    }
+
+    /** A card that exists before its detail call: id, name, derived artwork. */
+    fun stubTitle(id: String, name: String): Title = Title(
+        id = id,
+        name = name,
+        type = TitleType.MOVIE,
+        year = 0,
+        maturity = "",
+        synopsis = "",
+        genres = emptyList(),
+        cast = emptyList(),
+        creators = "",
+        poster = NetMirrorApi.poster(id),
+        backdrop = NetMirrorApi.backdrop(id),
+        matchPct = 90,
+    ).also {
+        cache[id] = it
+        origins[id] = NetMirrorApi.DEFAULT_ORIGIN
     }
 
     /** Fetches a title once; false when the request failed (or was cancelled). */
@@ -626,7 +612,7 @@ object Repository {
         return result.hits.mapNotNull { hit ->
             cache[hit.id] ?: Title(
                 id = hit.id,
-                name = hit.title.ifBlank { "Untitled" },
+                name = hit.title.trim(),
                 type = TitleType.MOVIE,
                 year = 0,
                 maturity = "",

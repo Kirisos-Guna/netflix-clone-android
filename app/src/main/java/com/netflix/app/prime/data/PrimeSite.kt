@@ -50,6 +50,8 @@ object PrimeSite {
     data class Hit(val id: String, val title: String, val year: String, val runtime: String)
 
     fun poster(id: String) = "$IMG/341/$id.jpg"
+    /** 2:3 key art used by the app's poster rails (site's `pv/v` folder). */
+    fun portrait(id: String) = "$IMG/v/$id.jpg"
     fun logo(id: String) = "$IMG/n/341/$id.jpg"
     fun backdrop(id: String) = "$IMG/c/$id.jpg"
 

@@ -1,7 +1,9 @@
 package com.netflix.app.data
 
 import android.util.Log
+import android.content.Context
 import android.webkit.CookieManager
+import android.webkit.WebView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
@@ -20,6 +22,27 @@ import java.net.URL
 object NfHome {
 
     private const val HOME = "https://net11.cc/home"
+    private const val ORIGIN = "https://net11.cc"
+
+    private var appContext: Context? = null
+
+    fun init(context: Context) {
+        if (appContext == null) appContext = context.applicationContext
+    }
+
+    /**
+     * CookieManager only exposes the persisted site session once a WebView
+     * provider exists in the process. Release builds don't otherwise create one
+     * before the home loads, which made the request arrive without the
+     * Cloudflare clearance cookie and always fall back.
+     */
+    private suspend fun warmProvider() {
+        if (!CookieManager.getInstance().getCookie(ORIGIN).isNullOrBlank()) return
+        val ctx = appContext ?: return
+        withContext(Dispatchers.Main) {
+            runCatching { WebView(ctx).destroy() }
+        }
+    }
 
     data class Rail(val title: String, val ids: List<String>)
 
@@ -28,7 +51,9 @@ object NfHome {
 
     suspend fun rails(force: Boolean = false): List<Rail> = withContext(Dispatchers.IO) {
         if (!force) cached?.let { return@withContext it }
-        val parsed = parse(fetch())
+        warmProvider()
+        val html = fetch()
+        val parsed = parse(html)
         if (parsed.isNotEmpty()) cached = parsed
         parsed
     }

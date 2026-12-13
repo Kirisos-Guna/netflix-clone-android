@@ -137,7 +137,10 @@ private const val HIDE_SITE_UI = """
 (function(){
   try{
     var st=document.createElement('style');
-    st.textContent='video{width:100%!important;height:100%!important;object-fit:contain!important;background:#000;} .jw-controls,.jw-logo,.jw-title,.jw-display,.jw-watermark,.jw-overlays,.jw-ad,.jw-preview,.jw-pip-container{display:none!important;visibility:hidden!important;}';
+    // Keep .jw-overlays visible: it hosts the caption renderer. Only the
+    // player chrome (control bar, big play button, logo, ads) is hidden.
+    st.textContent='video{width:100%!important;height:100%!important;object-fit:contain!important;background:#000;} .jw-controls,.jw-logo,.jw-title,.jw-display,.jw-watermark,.jw-ad,.jw-preview,.jw-pip-container{display:none!important;visibility:hidden!important;}'+
+      '.jw-text-track-cue,.jw-text-track-display,.jw-captions-text,.jw-captions-window{background:transparent!important;background-color:transparent!important;text-shadow:0 0 5px rgba(0,0,0,.95),0 2px 3px rgba(0,0,0,.95)!important;}';
     (document.head||document.documentElement).appendChild(st);
   }catch(e){}
 })()
@@ -407,7 +410,8 @@ fun PrimeWebPlayer(titleId: String, startSeason: Int, startEpisode: Int, onBack:
                             )
                         }
                     }
-                    val captionsOn = state.curText >= 0
+                    // JW's caption list starts with Off at index 0.
+                    val captionsOn = state.curText > 0
                     Icon(
                         if (captionsOn) Icons.Filled.Subtitles else Icons.Outlined.Subtitles,
                         if (captionsOn) "Subtitles on" else "Subtitles off",
@@ -417,7 +421,7 @@ fun PrimeWebPlayer(titleId: String, startSeason: Int, startEpisode: Int, onBack:
                                 webView?.js("try{window.jwplayer().setCurrentCaptions(-1)}catch(e){}")
                                 state.curText = -1
                             } else {
-                                val first = state.text.firstOrNull { !it.name.equals("off", true) }
+                                val first = state.text.firstOrNull { it.index > 0 && !it.name.equals("off", true) }
                                 if (first != null) {
                                     webView?.js("try{window.jwplayer().setCurrentCaptions(${first.index})}catch(e){}")
                                     state.curText = first.index

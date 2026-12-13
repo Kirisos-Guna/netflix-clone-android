@@ -3,140 +3,87 @@ package com.netflix.app.ui.screens
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.offset
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.drawscope.translate
-import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import com.netflix.app.R
 import com.netflix.app.ui.components.N_VIEW_H
-import com.netflix.app.ui.components.Wordmark
 import com.netflix.app.ui.theme.FxColors
 
 /*
  * Launch splash, matched to the official Netflix app.
  *
- * Geometry was measured from native device screenshots of the official app
+ * Geometry measured from native device screenshots of the official app
  * (fractions of screen width / height):
- *   wordmark   width 0.715 W, left 0.143, vertical centre 0.494 H (red)
- *   ring       centre (0.500 W, 0.630 H), outer radius 0.038 W, stroke 0.011 W (red)
+ *   wordmark   width 0.715 W, vertical centre 0.494 H (red)
+ *   ring       centre 0.500 W / 0.630 H, outer radius 0.0384 W, stroke 0.0105 W
  *
- * Timing was measured from a 10 fps screen recording of the official app,
- * with the animation starting 4.2 s into the recording:
- *   0.0 - 1.5 s   wordmark opens outward from the centre
- *   1.5 - 3.1 s   wordmark holds
- *   3.1 s         red ring appears
- *   5.4 s         cut to black, splash ends
+ * Drawn on the frame clock instead of played back as a clip. A 60 fps H.264
+ * ident has to be decoded and presented on the emulator's software path, which
+ * stretched the reveal and dropped frames; two bitmap blits per frame cannot.
+ *
+ * Timeline (ms) — one continuous motion, no holds inside the reveal:
+ *   0     -  760   wordmark opens outward from the centre (ease-in-out cubic)
+ *   760   - 1000   wordmark holds
+ *   1000  - 1300   ring fades and scales in
+ *   1800           splash ends, profile gate takes over
  */
-private const val END_MS = 5400f           // total animation length
-private const val RING_AT_MS = 3100f       // ring appears
-private const val WORDMARK_W = 0.715f      // of screen width
-private const val WORDMARK_CY = 0.494f     // vertical centre, of screen height
-private const val RING_CY = 0.630f         // of screen height
-private const val RING_OUTER_W = 0.0384f   // of screen width
-private const val RING_STROKE_W = 0.0105f  // of screen width
+private const val END_MS = 1800f          // splash hands over
+private const val OPEN_MS = 760f          // wordmark fully open
+private const val RING_AT_MS = 1000f      // ring starts appearing
+private const val RING_IN_MS = 300f       // ring fade/scale duration
+private const val WORDMARK_W = 0.715f     // of screen width
+private const val WORDMARK_CY = 0.494f    // vertical centre, of screen height
+private const val RING_CY = 0.630f        // of screen height
+private const val RING_OUTER_W = 0.0384f  // of screen width
+private const val RING_STROKE_W = 0.0105f // of screen width
 
-/** Visible share of the final wordmark width at each animation time (ms). */
-private val WIPE_KEYS = listOf(
-    0f to 0.138f,
-    200f to 0.292f,
-    400f to 0.292f,
-    600f to 0.582f,
-    700f to 0.666f,
-    1100f to 0.666f,
-    1200f to 0.961f,
-    1400f to 0.995f,
-    1500f to 1f,
-)
-
-/**
- * Monotone cubic (Fritsch-Carlson) tangents, computed once. Evaluating the curve
- * per frame must not allocate, otherwise the collector shows up as stutter.
- */
-private val WIPE_X = FloatArray(WIPE_KEYS.size) { WIPE_KEYS[it].first }
-private val WIPE_Y = FloatArray(WIPE_KEYS.size) { WIPE_KEYS[it].second }
-private val WIPE_M: FloatArray = run {
-    val n = WIPE_KEYS.size
-    val d = FloatArray(n - 1) { (WIPE_Y[it + 1] - WIPE_Y[it]) / (WIPE_X[it + 1] - WIPE_X[it]) }
-    val m = FloatArray(n)
-    m[0] = d[0]
-    m[n - 1] = d[n - 2]
-    for (i in 1 until n - 1) {
-        m[i] = if (d[i - 1] * d[i] <= 0f) 0f else (d[i - 1] + d[i]) / 2f
-    }
-    for (i in 0 until n - 1) {
-        if (d[i] == 0f) {
-            m[i] = 0f
-            m[i + 1] = 0f
-        } else {
-            val a = m[i] / d[i]
-            val b = m[i + 1] / d[i]
-            val h = a * a + b * b
-            if (h > 9f) {
-                val t = 3f / kotlin.math.sqrt(h)
-                m[i] = t * a * d[i]
-                m[i + 1] = t * b * d[i]
-            }
-        }
-    }
-    m
-}
-
-private fun wipeShare(ms: Float): Float {
-    val n = WIPE_X.size
-    if (ms <= WIPE_X[0]) return WIPE_Y[0]
-    if (ms >= WIPE_X[n - 1]) return 1f
-    var i = 0
-    while (i < n - 2 && ms > WIPE_X[i + 1]) i++
-    val h = WIPE_X[i + 1] - WIPE_X[i]
-    val t = ((ms - WIPE_X[i]) / h).coerceIn(0f, 1f)
-    val t2 = t * t
-    val t3 = t2 * t
-    val h00 = 2f * t3 - 3f * t2 + 1f
-    val h10 = t3 - 2f * t2 + t
-    val h01 = -2f * t3 + 3f * t2
-    val h11 = t3 - t2
-    return h00 * WIPE_Y[i] + h10 * h * WIPE_M[i] + h01 * WIPE_Y[i + 1] + h11 * h * WIPE_M[i + 1]
+/** Ease-in-out cubic: zero slope at both ends, one unbroken sweep between. */
+private fun easeInOut(t: Float): Float {
+    val x = t.coerceIn(0f, 1f)
+    return if (x < 0.5f) 4f * x * x * x else 1f - (-2f * x + 2f).let { it * it * it } / 2f
 }
 
 @Composable
 fun SplashScreen(onDone: () -> Unit) {
     val hold = LocalActivity.current?.intent?.getFloatExtra("hold_splash", -1f) ?: -1f
     val elapsedMs = remember { mutableFloatStateOf(if (hold in 0f..1f) hold * END_MS else 0f) }
-    // Decoded during composition, before the clock is anchored, so the first
-    // animation frame never waits on the bitmap.
-    val context = androidx.compose.ui.platform.LocalContext.current
+    val context = LocalContext.current
+
+    // Rasterised during composition so the first frame never waits on inflation.
     val wordmark = remember {
-        // The wordmark is a vector; rasterise it once during composition so the
-        // animation never pays for a drawable inflation mid-reveal.
-        val d = androidx.core.content.ContextCompat.getDrawable(context, R.drawable.ic_netflix_wordmark)!!
+        val d = ContextCompat.getDrawable(context, R.drawable.ic_netflix_wordmark)!!
         val dw = d.intrinsicWidth.takeIf { it > 0 } ?: 1024
         val dh = d.intrinsicHeight.takeIf { it > 0 } ?: 277
         val bmp = android.graphics.Bitmap.createBitmap(dw, dh, android.graphics.Bitmap.Config.ARGB_8888)
-        val canvas = android.graphics.Canvas(bmp)
         d.setBounds(0, 0, dw, dh)
-        d.draw(canvas)
+        d.draw(android.graphics.Canvas(bmp))
         bmp.asImageBitmap()
     }
 
-    // Anchor to the first presented frame: a slow first draw must not skip a
-    // slice of the reveal.
+    // Anchor the clock to the first presented frame so a slow first draw cannot
+    // skip part of the reveal, then advance on every frame until the end.
+    var handedOver by remember { mutableStateOf(false) }
+    fun handOver() {
+        if (handedOver) return
+        handedOver = true
+        onDone()
+    }
+
     LaunchedEffect(Unit) {
         if (hold in 0f..1f) return@LaunchedEffect
         var startNs = 0L
@@ -147,11 +94,19 @@ fun SplashScreen(onDone: () -> Unit) {
             elapsedMs.floatValue = ((nowNs - startNs) / 1_000_000f).coerceAtMost(END_MS)
             if (elapsedMs.floatValue >= END_MS) break
         }
-        onDone()
+        handOver()
     }
 
-    // Everything is drawn in one canvas and the clock is read in the draw phase,
-    // so each frame invalidates the draw only - no recomposition, no allocation.
+    // Wall-clock failsafe: if the frame clock stalls (activity paused mid-reveal,
+    // surface lost) the launch still leaves the splash instead of parking on it.
+    LaunchedEffect(Unit) {
+        if (hold in 0f..1f) return@LaunchedEffect
+        kotlinx.coroutines.delay(3_000)
+        handOver()
+    }
+
+    // One canvas, clock read in the draw phase: each frame invalidates the draw
+    // only — no recomposition, no allocation, no decoder in the path.
     Canvas(Modifier.fillMaxSize().background(Color.Black)) {
         val ms = elapsedMs.floatValue
         val w = size.width
@@ -160,7 +115,8 @@ fun SplashScreen(onDone: () -> Unit) {
         val fullH = fullW / (1024f / N_VIEW_H)
         val left = (w - fullW) / 2f
         val top = h * WORDMARK_CY - fullH / 2f
-        val win = w * WORDMARK_W * wipeShare(ms)
+        val share = easeInOut(ms / OPEN_MS)
+        val win = fullW * share
         clipRect(
             left = (w - win) / 2f,
             top = 0f,
@@ -176,15 +132,15 @@ fun SplashScreen(onDone: () -> Unit) {
             )
         }
         if (ms >= RING_AT_MS) {
-            val ringIn = ((ms - RING_AT_MS) / 180f).coerceIn(0f, 1f)
+            val ringIn = easeInOut((ms - RING_AT_MS) / RING_IN_MS)
             val stroke = w * RING_STROKE_W
-            val outer = w * RING_OUTER_W
+            val outer = w * RING_OUTER_W * (0.92f + 0.08f * ringIn)
             drawCircle(
                 color = FxColors.Red,
                 radius = outer - stroke / 2f,
                 center = Offset(w / 2f, h * RING_CY),
                 alpha = ringIn,
-                style = Stroke(width = stroke * (0.9f + 0.1f * ringIn)),
+                style = Stroke(width = stroke),
             )
         }
     }

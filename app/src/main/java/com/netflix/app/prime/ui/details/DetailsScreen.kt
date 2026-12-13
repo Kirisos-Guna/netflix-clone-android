@@ -41,6 +41,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.PlayArrow
@@ -52,12 +53,15 @@ import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.ThumbDown
 import androidx.compose.material.icons.outlined.ThumbUp
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -126,6 +130,17 @@ fun DetailsScreen(
     var tabTouched by rememberSaveable(id) { mutableStateOf(false) }
     var season by rememberSaveable(id) { mutableIntStateOf(1) }
     val related = remember(title.id, title.seasons.size) { PrimeRepo.related(title) }
+    val scope = rememberCoroutineScope()
+
+    fun pickSeason(number: Int) {
+        season = number
+        val s = t?.seasons?.firstOrNull { it.number == number }
+        if (s != null && s.episodes.isEmpty()) {
+            scope.launch {
+                PrimeRepo.loadSeason(title.id, number)?.let { t = it }
+            }
+        }
+    }
 
     // A series opens on its episode list and latest season, the way the site does.
     LaunchedEffect(title.id, title.seasons.size) {
@@ -137,14 +152,23 @@ fun DetailsScreen(
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 32.dp)) {
             item { Header(title) }
             item { Info(title, season, onPlay, onRestart) }
-            if (isSeries && title.seasons.isNotEmpty()) item { SeasonRow(title, season) { season = it } }
+            if (isSeries && title.seasons.isNotEmpty()) item { SeasonRow(title, season) { pickSeason(it) } }
             item { Tabs(tabs, tab) { tab = it; tabTouched = true } }
             when (tabs[tab]) {
-                "Episodes" -> items(
-                    title.seasons.firstOrNull { it.number == season }?.episodes.orEmpty(),
-                    key = { "${it.season}-${it.number}" },
-                ) { ep ->
-                    EpisodeRow(title, ep) { onPlay(title.id, ep.season, ep.number) }
+                "Episodes" -> {
+                    val seasonEpisodes = title.seasons.firstOrNull { it.number == season }?.episodes.orEmpty()
+                    if (seasonEpisodes.isEmpty()) {
+                        item {
+                            Text(
+                                "Loading episodes?", color = SB.TextDim, fontSize = 14.sp,
+                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 24.dp),
+                            )
+                        }
+                    } else {
+                        items(seasonEpisodes, key = { "${it.season}-${it.number}" }) { ep ->
+                            EpisodeRow(title, ep) { onPlay(title.id, ep.season, ep.number) }
+                        }
+                    }
                 }
                 "Related" -> items(related.chunked(3)) { row ->
                     Row(Modifier.padding(horizontal = 16.dp, vertical = 5.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -364,36 +388,28 @@ private fun DownloadBar(key: String, what: String?, onDone: () -> Unit, onStart:
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SeasonRow(t: Title, season: Int, onPick: (Int) -> Unit) {
     var open by remember { mutableStateOf(false) }
-    val eps = t.seasons[season - 1].episodes
+    val eps = t.seasons.firstOrNull { it.number == season }?.episodes.orEmpty()
     val keys = eps.map { AppState.epKey(t.id, season, it.number) }
     val states = keys.map { AppState.downloads[it] }
     val done = states.count { it?.status == DlStatus.Done }
     val busy = states.count { it != null && it.status != DlStatus.Done }
+
     Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp).padding(bottom = 18.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box {
-            Row(
-                Modifier.clip(RoundedCornerShape(10.dp)).border(1.dp, SB.Outline, RoundedCornerShape(10.dp))
-                    .clickable(enabled = t.seasons.size > 1) { open = true }.padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("Season $season", color = Color.White, fontSize = 16.sp)
-                Text(" (${eps.size} episodes)", color = SB.TextDim, fontSize = 12.sp)
-                Spacer(Modifier.width(10.dp))
-                Icon(Icons.Filled.KeyboardArrowDown, null, tint = Color.White)
-            }
-            DropdownMenu(open, { open = false }, containerColor = SB.Surface) {
-                t.seasons.forEach { s ->
-                    DropdownMenuItem(
-                        text = { Text("Season ${s.number} (${s.episodes.size} episodes)", color = Color.White) },
-                        onClick = { onPick(s.number); open = false },
-                    )
-                }
-            }
+        Row(
+            Modifier.clip(RoundedCornerShape(10.dp)).border(1.dp, SB.Outline, RoundedCornerShape(10.dp))
+                .clickable(enabled = t.seasons.size > 1) { open = true }.padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Season $season", color = Color.White, fontSize = 16.sp)
+            Text(" (${eps.size} episodes)", color = SB.TextDim, fontSize = 12.sp)
+            Spacer(Modifier.width(10.dp))
+            Icon(Icons.Filled.KeyboardArrowDown, null, tint = Color.White)
         }
-        Spacer(Modifier.weight(1f))
+        Spacer(Modifier.width(10.dp))
         Row(
             Modifier.clip(RoundedCornerShape(8.dp)).clickable {
                 if (done < eps.size) AppState.downloadSeason(t.id, season, eps.size)
@@ -401,7 +417,7 @@ private fun SeasonRow(t: Title, season: Int, onPick: (Int) -> Unit) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             val agg = when {
-                done == eps.size -> com.netflix.app.prime.data.DlState(1f, DlStatus.Done, 0)
+                eps.isNotEmpty() && done == eps.size -> com.netflix.app.prime.data.DlState(1f, DlStatus.Done, 0)
                 busy > 0 -> com.netflix.app.prime.data.DlState(states.sumOf { (it?.progress ?: 0f).toDouble() }.toFloat() / eps.size, DlStatus.Downloading, 0)
                 else -> null
             }
@@ -409,12 +425,68 @@ private fun SeasonRow(t: Title, season: Int, onPick: (Int) -> Unit) {
             Spacer(Modifier.width(10.dp))
             Text(
                 when {
-                    done == eps.size -> "Downloaded S$season"
+                    eps.isNotEmpty() && done == eps.size -> "Downloaded S$season"
                     busy > 0 -> "$done/${eps.size} done"
                     else -> "Download S$season"
                 },
-                color = Color.White, fontSize = 12.sp,
+                color = Color.White, fontSize = 12.sp, maxLines = 1, softWrap = false,
             )
+        }
+    }
+
+    if (open) {
+        ModalBottomSheet(
+            onDismissRequest = { open = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = Color(0xFF1E1F21),
+            contentColor = Color.White,
+            shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp),
+            dragHandle = {
+                Box(
+                    Modifier.padding(top = 16.dp, bottom = 6.dp).size(width = 38.dp, height = 4.dp)
+                        .clip(CircleShape).background(Color(0xFF6E7A86)),
+                )
+            },
+        ) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 26.dp).padding(bottom = 16.dp)) {
+                Spacer(Modifier.height(19.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "Select season", color = Color.White, fontSize = 26.sp,
+                        fontWeight = FontWeight.ExtraBold, modifier = Modifier.weight(1f),
+                    )
+                    Box(
+                        Modifier.size(34.dp).clip(CircleShape).background(Color(0xFF2A2C2F))
+                            .clickable { open = false },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Filled.Close, "Close", tint = Color.White, modifier = Modifier.size(19.dp))
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                t.seasons.forEach { s ->
+                    val selected = s.number == season
+                    val year = s.episodes.firstOrNull()?.airDate?.takeLast(4)?.filter { it.isDigit() }.orEmpty()
+                    Row(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                            .clickable { onPick(s.number); open = false }
+                            .padding(horizontal = 4.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Season ${s.number}", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                            Text(
+                                "${s.episodes.size} episodes" + if (year.length == 4) "  $year" else "",
+                                color = SB.TextDim, fontSize = 14.sp,
+                            )
+                        }
+                        if (selected) {
+                            Icon(Icons.Filled.Check, "Selected", tint = Color.White, modifier = Modifier.size(24.dp))
+                        }
+                    }
+                }
+                Spacer(Modifier.navigationBarsPadding())
+            }
         }
     }
 }

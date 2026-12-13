@@ -100,7 +100,7 @@ fun HomeScreen(onOpen: (String) -> Unit, onPlay: (String) -> Unit, onRestart: (S
         contentPadding = PaddingValues(bottom = 28.dp),
     ) {
         item {
-            Column(Modifier.fillMaxWidth().statusBarsPadding().padding(start = 32.dp, top = 18.dp)) {
+            Column(Modifier.fillMaxWidth().statusBarsPadding().padding(start = 16.dp, top = 18.dp)) {
                 if (browse) Text("Prime", color = Color.White, fontSize = 34.sp, fontWeight = FontWeight.ExtraBold)
                 else Logo()
                 Spacer(Modifier.height(24.dp))

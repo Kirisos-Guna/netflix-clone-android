@@ -44,7 +44,7 @@ object PrimeRepo {
 
             // Hero: the site's slider. Artwork is Amazon's own banner + logo PNG.
             val slides = home.slides.map { s ->
-                val base = cache[s.id] ?: stub(s.id, s.title, PrimeSite.poster(s.id))
+                val base = cache[s.id] ?: stub(s.id, s.title, PrimeSite.portrait(s.id))
                 base.copy(
                     name = s.title.ifBlank { base.name },
                     synopsis = s.synopsis.ifBlank { base.synopsis },
@@ -59,9 +59,9 @@ object PrimeRepo {
             rails.clear()
             home.rails.forEach { r ->
                 val items = r.ids.distinct().map { id ->
-                    cache[id] ?: stub(id, "", PrimeSite.poster(id)).also { cache[id] = it }
+                    cache[id] ?: stub(id, "", PrimeSite.portrait(id)).also { cache[id] = it }
                 }
-                if (items.isNotEmpty()) rails += Rail(r.title, RailStyle.Landscape, items)
+                if (items.isNotEmpty()) rails += Rail(r.title, RailStyle.Portrait, items)
             }
 
             // The slider gives ids and copy but no names; the site shows a logo
@@ -97,7 +97,7 @@ object PrimeRepo {
     fun byId(id: String): Title? = cache[id]
 
     /** Never crashes on an id that has not been resolved yet. */
-    fun titleOrStub(id: String): Title = cache[id] ?: stub(id, "", PrimeSite.poster(id)).also { cache[id] = it }
+    fun titleOrStub(id: String): Title = cache[id] ?: stub(id, "", PrimeSite.portrait(id)).also { cache[id] = it }
 
     /** Full metadata for the details page (post.php), cached. */
     suspend fun details(id: String): Title? = withContext(Dispatchers.IO) {
@@ -137,7 +137,7 @@ object PrimeRepo {
                 videoUrl = hit.id,
                 cast = emptyList(),
                 director = "",
-                poster = PrimeSite.poster(hit.id),
+                poster = PrimeSite.portrait(hit.id),
                 backdrop = PrimeSite.backdrop(hit.id),
             ).also { cache[hit.id] = it }
         }
@@ -223,7 +223,7 @@ object PrimeRepo {
             director = post.optString("director"),
             seasons = seasons,
             progress = null,
-            poster = PrimeSite.poster(id),
+            poster = PrimeSite.portrait(id),
             backdrop = PrimeSite.backdrop(id),
         )
     }
@@ -240,25 +240,7 @@ object PrimeRepo {
         }.orEmpty()
         if (refs == null && inlineObjs.isEmpty()) return emptyList()
 
-        fun episodesOf(objs: List<JSONObject>): List<Episode> {
-            val out = ArrayList<Episode>()
-            objs.forEachIndexed { i, o ->
-                val epId = o.optString("id")
-                if (epId.isBlank()) return@forEachIndexed
-                val epNo = o.optString("ep").filter { it.isDigit() }.toIntOrNull() ?: (i + 1)
-                val seasonNo = o.optString("s").filter { it.isDigit() }.toIntOrNull() ?: 1
-                out += Episode(
-                    season = seasonNo,
-                    number = epNo,
-                    title = o.optString("t").ifBlank { "Episode $epNo" },
-                    minutes = parseDuration(o.optString("time")),
-                    synopsis = o.optString("ep_desc"),
-                    videoUrl = epId,
-                    airDate = o.optString("r_date"),
-                )
-            }
-            return out
-        }
+        fun episodesOf(objs: List<JSONObject>): List<Episode> = parseEpisodes(objs)
 
         // The post's own episodes are the current season, matched by their `s`.
         val current = episodesOf(inlineObjs)
@@ -291,7 +273,48 @@ object PrimeRepo {
             }.awaitAll()
         }.forEach { (num, eps) -> fetched[num] = eps }
 
-        return numbers.sortedBy { it.first }.map { (num, _) -> Season(num, fetched[num].orEmpty()) }
+        val ids = numbers.toMap()
+        return numbers.sortedBy { it.first }.map { (num, _) -> Season(num, fetched[num].orEmpty(), ids[num].orEmpty()) }
+    }
+
+    /** One episodes.php record list -> [Episode]s. */
+    private fun parseEpisodes(objs: List<JSONObject>): List<Episode> {
+        val out = ArrayList<Episode>(objs.size)
+        objs.forEachIndexed { i, o ->
+            val epId = o.optString("id")
+            if (epId.isBlank()) return@forEachIndexed
+            val epNo = o.optString("ep").filter { it.isDigit() }.toIntOrNull() ?: (i + 1)
+            val seasonNo = o.optString("s").filter { it.isDigit() }.toIntOrNull() ?: 1
+            out += Episode(
+                season = seasonNo,
+                number = epNo,
+                title = o.optString("t").ifBlank { "Episode $epNo" },
+                minutes = parseDuration(o.optString("time")),
+                synopsis = o.optString("ep_desc"),
+                videoUrl = epId,
+                airDate = o.optString("r_date"),
+            )
+        }
+        return out
+    }
+
+    /**
+     * Fetches a season's episodes on demand when the details page only carried
+     * the latest one (older seasons can fail their first request under load).
+     */
+    suspend fun loadSeason(titleId: String, seasonNumber: Int): Title? = withContext(Dispatchers.IO) {
+        val known = cache[titleId] ?: return@withContext null
+        val season = known.seasons.firstOrNull { it.number == seasonNumber } ?: return@withContext known
+        if (season.episodes.isNotEmpty() || season.id.isBlank()) return@withContext known
+        val objs = runCatching { PrimeSite.episodes(titleId, season.id) }.getOrNull().orEmpty()
+        if (objs.isEmpty()) return@withContext known
+        val updated = known.copy(
+            seasons = known.seasons.map { s ->
+                if (s.number == seasonNumber) s.copy(episodes = parseEpisodes(objs)) else s
+            },
+        )
+        cache[titleId] = updated
+        updated
     }
 
     private fun parseDuration(label: String): Int {

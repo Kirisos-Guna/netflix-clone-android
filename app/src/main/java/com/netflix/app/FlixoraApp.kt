@@ -8,6 +8,7 @@ import com.netflix.app.data.AppState
 import com.netflix.app.data.AppStore
 import com.netflix.app.data.NetMirrorApi
 import com.netflix.app.data.NetMirrorSession
+import com.netflix.app.data.NfHome
 import com.netflix.app.data.OfflineDownloads
 import com.netflix.app.data.Repository
 import com.netflix.app.prime.data.AppState as PrimeAppState
@@ -27,6 +28,7 @@ class FlixoraApp : Application(), ImageLoaderFactory {
         Repository.loadProfiles()
         AppState.restore()
         PrimeAppState.init(this)
+        NfHome.init(this)
         OfflineDownloads.init(this)
         // Only debuggable builds expose the hidden player's WebView so its DOM
         // can be inspected over chrome://inspect; installed builds stay sealed.

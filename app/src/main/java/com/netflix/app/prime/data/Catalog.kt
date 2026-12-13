@@ -12,7 +12,7 @@ data class Episode(
     val airDate: String,
 )
 
-data class Season(val number: Int, val episodes: List<Episode>)
+data class Season(val number: Int, val episodes: List<Episode>, val id: String = "")
 
 data class Title(
     val id: String,

@@ -132,6 +132,12 @@ fun HomeScreen(nav: Nav, filter: TitleType? = null, genre: String? = null, onBac
     }
     val hero = rows.firstOrNull { it.style != RowStyle.CONTINUE }?.items?.firstOrNull()
 
+    // The home is the NetMirror site's feed. No feed means no session (or the
+    // site is unreachable) ? show the sign-in gate instead of cached/genre
+    // leftovers, which looked like a different catalogue.
+    val feedRows = Repository.rows.filter { it.style != RowStyle.CONTINUE }
+    val needsSignIn = feedRows.isEmpty() && !Repository.loading.value
+
     var chipsVisible by remember { mutableStateOf(true) }
     var lastIndex by remember { mutableIntStateOf(0) }
     var lastOffset by remember { mutableIntStateOf(0) }
@@ -148,7 +154,9 @@ fun HomeScreen(nav: Nav, filter: TitleType? = null, genre: String? = null, onBac
     if (onBack != null) BackHandler { onBack() }
 
     Box(Modifier.fillMaxSize()) {
-        if (hero == null) {
+        if (needsSignIn) {
+            SignInGate(nav)
+        } else if (hero == null) {
             Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
                 val loadingNow = Repository.loading.value || !Repository.loaded.value
                 val filtered = filter != null || genre != null
@@ -207,7 +215,7 @@ fun HomeScreen(nav: Nav, filter: TitleType? = null, genre: String? = null, onBac
                     }
                 }
             }
-            TopBar(
+            if (!needsSignIn) TopBar(
                 filter = filter, genre = genre, onBack = onBack, nav = nav,
                 chipsVisible = chipsVisible, onCategories = { showCategories = true },
             )
@@ -293,6 +301,43 @@ fun HomeScreen(nav: Nav, filter: TitleType? = null, genre: String? = null, onBac
             showCategories = false
             nav.browse(if (filter == TitleType.MOVIE) "movies" else if (filter == TitleType.SERIES) "tv" else "all", g)
         }
+    }
+}
+
+/** Full-screen gate shown when the NetMirror site feed is unavailable. */
+@Composable
+private fun SignInGate(nav: Nav) {
+    val scope = rememberCoroutineScope()
+    Column(
+        Modifier.fillMaxSize().background(Color.Black).statusBarsPadding()
+            .padding(horizontal = 32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        NMark(height = 44.dp)
+        Spacer(Modifier.height(26.dp))
+        Text(
+            "Sign in to NetMirror", color = Color.White, fontSize = 26.sp,
+            fontWeight = FontWeight.Bold, textAlign = TextAlign.Center,
+        )
+        Spacer(Modifier.height(10.dp))
+        Text(
+            "The home feed and catalogue come from the NetMirror site. Sign in again to load them.",
+            color = FxColors.TextSecondary, fontSize = 15.sp, textAlign = TextAlign.Center, lineHeight = 21.sp,
+        )
+        Spacer(Modifier.height(26.dp))
+        Text(
+            "Sign in", color = Color.Black, fontSize = 17.sp, fontWeight = FontWeight.Bold,
+            modifier = Modifier.clip(RoundedCornerShape(8.dp)).background(Color.White)
+                .clickable { nav.signIn() }.padding(horizontal = 42.dp, vertical = 13.dp),
+        )
+        Spacer(Modifier.height(16.dp))
+        Text(
+            "Retry", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.clip(RoundedCornerShape(8.dp))
+                .clickable { scope.launch { Repository.loadHome(force = true) } }
+                .padding(horizontal = 24.dp, vertical = 10.dp),
+        )
     }
 }
 
