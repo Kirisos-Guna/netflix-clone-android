@@ -64,12 +64,13 @@ fun PlayerSeekBar(fraction: Float, buffered: Float, onSeek: (Float) -> Unit, mod
                 ) { change, _ -> dragging = (change.position.x / size.width).coerceIn(0f, 1f) }
             },
     ) {
+        // Real phone player seek bar: 2 dp #666 track, red fill, red 21 dp knob,
+        // no separate buffered stripe (the grey track is uniform).
         val y = size.height / 2
-        val h = 3.dp.toPx()
-        drawRoundRect(Color(0x55FFFFFF), androidx.compose.ui.geometry.Offset(0f, y - h / 2), androidx.compose.ui.geometry.Size(size.width, h), androidx.compose.ui.geometry.CornerRadius(h))
-        drawRoundRect(Color(0x99FFFFFF), androidx.compose.ui.geometry.Offset(0f, y - h / 2), androidx.compose.ui.geometry.Size(size.width * buffered.coerceIn(0f, 1f), h), androidx.compose.ui.geometry.CornerRadius(h))
+        val h = 2.5.dp.toPx()
+        drawRoundRect(Color(0xFF666666), androidx.compose.ui.geometry.Offset(0f, y - h / 2), androidx.compose.ui.geometry.Size(size.width, h), androidx.compose.ui.geometry.CornerRadius(h))
         drawRoundRect(FxColors.Red, androidx.compose.ui.geometry.Offset(0f, y - h / 2), androidx.compose.ui.geometry.Size(size.width * shown, h), androidx.compose.ui.geometry.CornerRadius(h))
-        drawCircle(FxColors.Red, (if (dragging != null) 10.dp else 7.dp).toPx(), androidx.compose.ui.geometry.Offset(size.width * shown, y))
+        drawCircle(FxColors.Red, (if (dragging != null) 11.5.dp else 10.5.dp).toPx(), androidx.compose.ui.geometry.Offset(size.width * shown, y))
     }
 }
 
@@ -108,9 +109,9 @@ fun PlayerBottomAction(icon: ImageVector, label: String, onClick: () -> Unit) {
         Modifier.clip(RoundedCornerShape(4.dp)).clickable(onClick = onClick).padding(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, null, tint = Color.White, modifier = Modifier.size(22.dp))
+        Icon(icon, null, tint = Color.White, modifier = Modifier.size(20.dp))
         Spacer(Modifier.width(6.dp))
-        Text(label, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        Text(label, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
     }
 }
 

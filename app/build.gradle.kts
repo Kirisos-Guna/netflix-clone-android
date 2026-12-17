@@ -11,8 +11,8 @@ android {
         applicationId = "com.netflix.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 8
-        versionName = "1.2.3"
+        versionCode = 9
+        versionName = "1.2.4"
     }
 
     buildTypes {
@@ -48,5 +48,6 @@ dependencies {
     implementation(libs.media3.exoplayer.hls)
     implementation(libs.media3.ui)
     implementation(libs.coil.compose)
+    implementation(libs.lottie.compose)
     debugImplementation(libs.compose.ui.tooling)
 }

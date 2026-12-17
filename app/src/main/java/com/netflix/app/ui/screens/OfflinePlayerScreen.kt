@@ -49,6 +49,17 @@ import com.netflix.app.data.DownloadMeta
 import com.netflix.app.data.OfflineDownloads
 import com.netflix.app.ui.Nav
 import com.netflix.app.ui.components.AppIcons
+import com.netflix.app.ui.components.NfIcons
+import com.netflix.app.ui.components.NetflixBufferingSpinner
+import com.netflix.app.ui.components.NetflixPlayPauseIcon
+import com.netflix.app.ui.theme.NetflixWidthScale
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import com.netflix.app.ui.components.PlayerBottomAction
 import com.netflix.app.ui.components.PlayerOverlay
 import com.netflix.app.ui.components.PlayerQualityChip
@@ -70,6 +81,11 @@ private data class OfflineTrack(
 @OptIn(UnstableApi::class)
 @Composable
 fun OfflinePlayerScreen(downloadId: String, nav: Nav) {
+    NetflixWidthScale { OfflinePlayerScreenBody(downloadId, nav) }
+}
+
+@Composable
+private fun OfflinePlayerScreenBody(downloadId: String, nav: Nav) {
     val context = LocalContext.current
     val activity = context as Activity
     var download by remember(downloadId) { mutableStateOf(OfflineDownloads.get(downloadId)) }
@@ -132,6 +148,7 @@ fun OfflinePlayerScreen(downloadId: String, nav: Nav) {
     var buffered by remember { mutableLongStateOf(0L) }
     var controlsVisible by remember { mutableStateOf(true) }
     var locked by remember { mutableStateOf(false) }
+    var brightness by remember { mutableFloatStateOf(0.5f) }
     var speed by remember { mutableFloatStateOf(1f) }
     var speedSheet by remember { mutableStateOf(false) }
     var tracksSheet by remember { mutableStateOf(false) }
@@ -244,8 +261,8 @@ fun OfflinePlayerScreen(downloadId: String, nav: Nav) {
             }
         }
 
-        if (buffering) {
-            CircularProgressIndicator(color = FxColors.Red, modifier = Modifier.align(Alignment.Center).size(56.dp))
+        if (buffering && !controlsVisible) {
+            NetflixBufferingSpinner(modifier = Modifier.align(Alignment.Center), box = 48.dp)
         }
 
         val flashLabel = seekFlash
@@ -262,8 +279,8 @@ fun OfflinePlayerScreen(downloadId: String, nav: Nav) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
-                    if (flashLabel?.startsWith("-") == true) AppIcons.Replay10 else AppIcons.Forward10,
-                    null, tint = Color.White, modifier = Modifier.size(26.dp),
+                    if (flashLabel?.startsWith("-") == true) NfIcons.NfRewind10 else NfIcons.NfForward10,
+                    null, tint = Color.White, modifier = Modifier.size(34.dp),
                 )
                 Spacer(Modifier.width(8.dp))
                 Text("${flashLabel.orEmpty().drop(1)} s", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
@@ -271,39 +288,125 @@ fun OfflinePlayerScreen(downloadId: String, nav: Nav) {
         }
 
         AnimatedVisibility(controlsVisible && !locked, enter = fadeIn(), exit = fadeOut()) {
-            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f))) {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(AppIcons.Back, "Back", tint = Color.White, modifier = Modifier.size(30.dp).clickable { nav.back() })
-                    Column(Modifier.weight(1f).padding(horizontal = 16.dp)) {
-                        Text(meta?.title ?: "Download", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                        if (!meta?.episode.isNullOrBlank()) {
-                            Text(meta.episode, color = FxColors.TextSecondary, fontSize = 12.sp, maxLines = 1)
+            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.35f))) {
+                val playerHeader = meta?.episode?.takeIf { it.isNotBlank() } ?: meta?.title ?: "Download"
+                Row(
+                    Modifier.align(Alignment.TopStart).padding(start = 19.dp, top = 13.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Icon(
+                        NfIcons.NfPlayerBack, "Back", tint = Color.White,
+                        modifier = Modifier.size(24.dp).clickable { nav.back() },
+                    )
+                    Spacer(Modifier.width(17.dp))
+                    Text(
+                        playerHeader, color = Color.White,
+                        fontSize = 17.sp, lineHeight = 22.sp, fontWeight = FontWeight.Bold,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 225.dp),
+                    )
+                }
+                val titleId = meta?.titleId
+                if (!titleId.isNullOrBlank()) {
+                    Row(
+                        Modifier.align(Alignment.TopCenter).padding(top = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        listOf(
+                            Triple(-1, NfIcons.NfThumbDown, 24.dp),
+                            Triple(1, NfIcons.NfThumbUp, 24.dp),
+                            Triple(2, NfIcons.NfDoubleThumb, 28.dp),
+                        ).forEach { (value, icon, box) ->
+                            val selected = AppState.liked[titleId] == value
+                            Box(
+                                Modifier.size(48.dp).clip(CircleShape)
+                                    .background(if (selected) Color(0xFF4D4D4D) else Color(0xFF333333))
+                                    .clickable { AppState.rate(titleId, if (selected) null else value) },
+                                contentAlignment = Alignment.Center,
+                            ) { Icon(icon, null, tint = Color.White, modifier = Modifier.size(box)) }
                         }
                     }
-                    Text(
-                        meta?.resolution?.takeIf { it.isNotBlank() } ?: "Downloaded",
-                        color = Color.White.copy(alpha = 0.7f),
-                        fontSize = 11.sp,
-                        modifier = Modifier.border(1.dp, Color.White.copy(alpha = 0.5f), RoundedCornerShape(2.dp)).padding(horizontal = 4.dp, vertical = 1.dp),
-                    )
-                    Spacer(Modifier.width(12.dp))
-                    Icon(AppIcons.Cast, "Cast", tint = Color.White, modifier = Modifier.size(26.dp))
                 }
-                Row(Modifier.align(Alignment.Center), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(72.dp)) {
-                    Icon(AppIcons.Replay10, "Back 10", tint = Color.White, modifier = Modifier.size(48.dp).clickable {
-                        seekBy(-10_000); flashSeek("-10")
-                    })
+                Row(
+                    Modifier.align(Alignment.TopEnd).padding(end = 16.dp, top = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(NfIcons.NfPlayerCast, "Cast", tint = Color.White, modifier = Modifier.size(28.dp))
+                    Spacer(Modifier.width(30.dp))
                     Icon(
-                        if (isPlaying) AppIcons.Pause else AppIcons.Play,
-                        "Play/Pause",
-                        tint = Color.White,
-                        modifier = Modifier.size(72.dp).clickable { togglePlay() },
+                        NfIcons.NfPlayerLock, "Lock playback controls", tint = Color.White,
+                        modifier = Modifier.size(24.dp).clickable { locked = true; controlsVisible = true },
                     )
-                    Icon(AppIcons.Forward10, "Forward 10", tint = Color.White, modifier = Modifier.size(48.dp).clickable {
-                        seekBy(10_000); flashSeek("+10")
-                    })
                 }
-                Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 24.dp, vertical = 8.dp)) {
+                Column(
+                    Modifier.align(Alignment.TopStart).padding(start = 11.dp, top = 86.dp).width(44.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Icon(NfIcons.NfSun, "Brightness", tint = Color.White, modifier = Modifier.size(24.dp))
+                    Spacer(Modifier.height(6.dp))
+                    Box(
+                        Modifier.width(44.dp).height(112.dp)
+                            .pointerInput(Unit) {
+                                detectTapGestures { pos ->
+                                    brightness = (1f - pos.y / size.height).coerceIn(0f, 1f)
+                                    runCatching {
+                                        val attrs = activity.window.attributes
+                                        attrs.screenBrightness = brightness.coerceIn(0.01f, 1f)
+                                        activity.window.attributes = attrs
+                                    }
+                                }
+                            }
+                            .pointerInput(Unit) {
+                                detectDragGestures { change, _ ->
+                                    change.consume()
+                                    brightness = (1f - change.position.y / size.height).coerceIn(0f, 1f)
+                                    runCatching {
+                                        val attrs = activity.window.attributes
+                                        attrs.screenBrightness = brightness.coerceIn(0.01f, 1f)
+                                        activity.window.attributes = attrs
+                                    }
+                                }
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Canvas(Modifier.width(6.dp).fillMaxHeight()) {
+                            val r = CornerRadius(size.width / 2f)
+                            drawRoundRect(Color(0xFF595959), cornerRadius = r)
+                            val fh = size.height * brightness.coerceIn(0f, 1f)
+                            if (fh > 0f) {
+                                drawRoundRect(
+                                    color = Color.White,
+                                    topLeft = Offset(0f, size.height - fh),
+                                    size = Size(size.width, fh),
+                                    cornerRadius = r,
+                                )
+                            }
+                        }
+                    }
+                }
+                Row(
+                    Modifier.align(Alignment.Center).padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(102.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        Modifier.size(84.dp).clickable { seekBy(-10_000); flashSeek("-10") },
+                        contentAlignment = Alignment.Center,
+                    ) { Icon(NfIcons.NfRewind10, "Back 10", tint = Color.White, modifier = Modifier.size(40.dp)) }
+                    Box(
+                        Modifier.size(84.dp).clickable { togglePlay() },
+                        contentAlignment = Alignment.Center,
+                    ) { NetflixPlayPauseIcon(isPlaying = isPlaying, box = 62.dp) }
+                    Box(
+                        Modifier.size(84.dp).clickable { seekBy(10_000); flashSeek("+10") },
+                        contentAlignment = Alignment.Center,
+                    ) { Icon(NfIcons.NfForward10, "Forward 10", tint = Color.White, modifier = Modifier.size(40.dp)) }
+                }
+                Column(
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                        .padding(horizontal = 25.dp).padding(bottom = 8.dp),
+                ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         PlayerSeekBar(
                             fraction = if (duration > 0) position.toFloat() / duration else 0f,
@@ -315,14 +418,24 @@ fun OfflinePlayerScreen(downloadId: String, nav: Nav) {
                             },
                             modifier = Modifier.weight(1f),
                         )
-                        Spacer(Modifier.width(12.dp))
-                        Text(formatPlayerTime((duration - position).coerceAtLeast(0)), color = Color.White, fontSize = 13.sp)
+                        Spacer(Modifier.width(14.dp))
+                        Text(
+                            formatPlayerTime((duration - position).coerceAtLeast(0)),
+                            color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold,
+                        )
                     }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                        PlayerBottomAction(AppIcons.Speed, "Speed (${formatPlayerSpeed(speed)}x)") { speedSheet = true }
-                        PlayerBottomAction(AppIcons.LockOpen, "Lock") { locked = true; controlsVisible = true }
-                        PlayerBottomAction(AppIcons.HighQuality, "Quality (${meta?.resolution?.takeIf { it.isNotBlank() } ?: "Downloaded"})") { qualitySheet = true }
-                        PlayerBottomAction(AppIcons.Subtitles, "Audio & Subtitles") { tracksSheet = true }
+                    Spacer(Modifier.height(14.dp))
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        PlayerBottomAction(NfIcons.NfClipIcon, "Clip") {
+                            android.widget.Toast.makeText(context, "Clip", android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                        PlayerBottomAction(NfIcons.NfSpeedIcon, "Speed (${formatPlayerSpeed(speed)}x)") { speedSheet = true }
+                        PlayerBottomAction(NfIcons.NfSubtitlesIcon, "Audio & Subtitles") { tracksSheet = true }
+                        PlayerBottomAction(NfIcons.NfSpeedIcon, "Quality") { qualitySheet = true }
                     }
                 }
             }
@@ -334,7 +447,7 @@ fun OfflinePlayerScreen(downloadId: String, nav: Nav) {
                     Box(
                         Modifier.size(52.dp).clip(CircleShape).border(1.5.dp, Color.White, CircleShape).clickable { locked = false },
                         contentAlignment = Alignment.Center,
-                    ) { Icon(AppIcons.Lock, "Unlock", tint = Color.White) }
+                    ) { Icon(NfIcons.NfPlayerLock, "Unlock", tint = Color.White, modifier = Modifier.size(26.dp)) }
                     Text("Screen Locked", color = Color.White, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
                     Text("Tap to unlock", color = FxColors.TextSecondary, fontSize = 11.sp)
                 }
@@ -434,6 +547,11 @@ fun OfflinePlayerScreen(downloadId: String, nav: Nav) {
                     }
                 }
                 Spacer(Modifier.height(20.dp))
+                PlayerQualityChip("Quality (${meta?.resolution?.takeIf { it.isNotBlank() } ?: "Downloaded"})", false) {
+                    tracksSheet = false
+                    qualitySheet = true
+                }
+                Spacer(Modifier.height(14.dp))
                 Text(
                     "Done",
                     color = Color.Black,

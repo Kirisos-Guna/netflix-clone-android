@@ -16,6 +16,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -27,6 +28,8 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -42,12 +45,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -56,23 +62,36 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
+import coil.compose.AsyncImage
 import com.netflix.app.data.AppState
 import com.netflix.app.data.DownloadMeta
 import com.netflix.app.data.Episode
 import com.netflix.app.data.NetMirrorSession
 import com.netflix.app.data.OfflineDownloads
 import com.netflix.app.data.Repository
+import com.netflix.app.data.Season
 import com.netflix.app.data.Title
 import com.netflix.app.data.TitleType
 import com.netflix.app.ui.Nav
 import com.netflix.app.ui.components.AppIcons
+import kotlinx.coroutines.launch
+import com.netflix.app.ui.components.NfIcons
+import com.netflix.app.ui.components.NetflixBufferingSpinner
+import com.netflix.app.ui.components.NetflixPlayPauseIcon
 import com.netflix.app.ui.components.PlayerQualityChip
 import com.netflix.app.ui.theme.FxColors
+import com.netflix.app.ui.theme.NetflixWidthScale
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 
 private data class TrackInfo(val index: Int, val name: String, val language: String)
+private data class PlayerRatingOpt(val v: Int, val icon: ImageVector, val box: Dp, val desc: String)
 
 private enum class PlayerSheet { NONE, SPEED, QUALITY, TRACKS, DOWNLOAD }
 
@@ -234,6 +253,11 @@ private fun mintJs(playId: String, ott: String): String {
 @OptIn(UnstableApi::class)
 @Composable
 fun PlayerScreen(id: String, episodeId: String?, startDownload: Boolean = false, nav: Nav) {
+    NetflixWidthScale { PlayerScreenBody(id, episodeId, startDownload, nav) }
+}
+
+@Composable
+private fun PlayerScreenBody(id: String, episodeId: String?, startDownload: Boolean = false, nav: Nav) {
     val context = LocalContext.current
     val activity = context as Activity
 
@@ -262,6 +286,7 @@ fun PlayerScreen(id: String, episodeId: String?, startDownload: Boolean = false,
     var resumedFor by remember { mutableStateOf<String?>(null) }
     var lastSaveAt by remember { mutableLongStateOf(0L) }
     var lastSavedPlay by remember { mutableStateOf<String?>(null) }
+    var brightness by remember { mutableFloatStateOf(0.5f) }
     var completedCleared by remember { mutableStateOf(false) }
     var sniffedStream by remember { mutableStateOf<String?>(null) }
     var downloadOpened by remember { mutableStateOf(false) }
@@ -271,6 +296,17 @@ fun PlayerScreen(id: String, episodeId: String?, startDownload: Boolean = false,
     var downloadBusy by remember { mutableStateOf(false) }
     var qualities by remember { mutableStateOf<List<QualityInfo>>(emptyList()) }
     var curQuality by remember { mutableIntStateOf(-1) }
+
+    // In-player Episodes panel (real Netflix: Episodes action replaces the
+    // controls with all episodes of the season, horizontally scrolled cards,
+    // season chip top-right, back arrow top-left).
+    var episodesOpen by remember { mutableStateOf(false) }
+    var panelSeason by remember { mutableIntStateOf(1) }
+    var panelEpisodes by remember { mutableStateOf<List<Episode>>(emptyList()) }
+    var panelLoading by remember { mutableStateOf(false) }
+    var seasonPickerOpen by remember { mutableStateOf(false) }
+    var currentSeasonNo by remember { mutableIntStateOf(1) }
+    val scope = rememberCoroutineScope()
 
     var audioTracks by remember { mutableStateOf<List<TrackInfo>>(emptyList()) }
     var textTracks by remember { mutableStateOf<List<TrackInfo>>(emptyList()) }
@@ -356,14 +392,37 @@ fun PlayerScreen(id: String, episodeId: String?, startDownload: Boolean = false,
             val t = Repository.detail(id)
             title = t
             if (t.type == TitleType.SERIES) {
-                val targetSeason = t.seasons.firstOrNull { s -> s.episodes.any { it.id == episodeId } }
+                // The episode being started can belong to a season whose episode
+                // list hasn't been fetched yet (resume mark from an older season,
+                // deep link): walk the seasons until the play id is found so the
+                // Episodes panel opens on the right season.
+                var foundSeason: Season? = null
+                var foundEps: List<Episode>? = null
+                if (episodeId != null) {
+                    for (s in t.seasons) {
+                        val eps = if (s.episodes.isNotEmpty()) {
+                            s.episodes
+                        } else {
+                            runCatching { Repository.seasonEpisodes(t.id, s.id) }.getOrNull().orEmpty()
+                        }
+                        if (eps.any { it.id == episodeId }) {
+                            foundSeason = s
+                            foundEps = eps
+                            break
+                        }
+                    }
+                }
+                val targetSeason = foundSeason
                     ?: t.seasons.firstOrNull { it.number == t.defaultSeason }
                     ?: t.seasons.firstOrNull()
                 if (targetSeason != null) {
-                    val eps = Repository.seasonEpisodes(t.id, targetSeason.id)
+                    val eps = foundEps ?: Repository.seasonEpisodes(t.id, targetSeason.id)
                     episodes = eps
                     val idx = eps.indexOfFirst { it.id == episodeId }
                     episodeIndex = if (idx >= 0) idx else 0
+                    currentSeasonNo = targetSeason.number
+                    panelSeason = targetSeason.number
+                    panelEpisodes = eps
                 }
             }
             val initial = episodeId
@@ -384,7 +443,7 @@ fun PlayerScreen(id: String, episodeId: String?, startDownload: Boolean = false,
 
     val t = title
     val current = episodes.getOrNull(episodeIndex)
-    val seasonNumber = t?.seasons?.firstOrNull { s -> s.episodes.any { it.id == current?.id } }?.number
+    val seasonNumber = currentSeasonNo
     val qualityLabel = qualities.firstOrNull { it.index == curQuality }?.let {
         when {
             it.height > 0 -> "${it.height}p"
@@ -395,8 +454,46 @@ fun PlayerScreen(id: String, episodeId: String?, startDownload: Boolean = false,
     val headerLabel = when {
         t == null -> ""
         t.type == TitleType.SERIES && current != null ->
-            "${t.name}  S${seasonNumber ?: 1}:E${current.number} \"${current.title}\""
+            "S${seasonNumber ?: 1}:E${current.number} \"${current.title}\""
         else -> t.name
+    }
+
+    fun applyBrightness(value: Float) {
+        brightness = value.coerceIn(0f, 1f)
+        runCatching {
+            val attrs = activity.window.attributes
+            attrs.screenBrightness = brightness.coerceIn(0.01f, 1f)
+            activity.window.attributes = attrs
+        }
+    }
+
+    /** Switches playback to another episode (same or another season). */
+    fun switchEpisode(list: List<Episode>, index: Int, seasonNo: Int) {
+        val ep = list.getOrNull(index) ?: return
+        saveProgress()
+        AppState.beginPlayback(id, ep.id)
+        episodes = list
+        episodeIndex = index
+        currentSeasonNo = seasonNo
+        playId = ep.id
+        ready = false
+        resolving = true
+        resumedFor = null
+        position = 0L
+        duration = 0L
+        isPlaying = false
+        buffering = true
+        speed = 1f
+        audioTracks = emptyList()
+        textTracks = emptyList()
+        curAudio = -1
+        curText = -1
+        completedCleared = false
+        lastSavedPlay = null
+        lastSaveAt = 0L
+        sniffedStream = null
+        qualities = emptyList()
+        curQuality = -1
     }
 
     /** Enqueue an offline download with the given tracks. No picker when [auto]. */
@@ -424,9 +521,24 @@ fun PlayerScreen(id: String, episodeId: String?, startDownload: Boolean = false,
             textLanguage = selText?.language?.takeIf { it.isNotBlank() } ?: selText?.name.orEmpty(),
             resolution = "${height}p",
             profileId = AppState.profile.value?.id ?: Repository.profiles.firstOrNull()?.id.orEmpty(),
+            episodeTitle = current?.title.orEmpty(),
+            episodeMeta = if (t?.type == TitleType.SERIES && current != null) "${current.durationMin}m" else "",
+            backdrop = t?.backdrop.orEmpty(),
+            still = current?.still.orEmpty(),
         )
-        if (OfflineDownloads.hasForPlay(meta.playId, meta.profileId)) {
-            Toast.makeText(context, "Already downloaded", Toast.LENGTH_SHORT).show()
+        val existing = OfflineDownloads.statusForPlay(meta.playId, meta.profileId)
+        if (existing != null) {
+            // Queued/running is not "already downloaded": resume a paused copy and
+            // leave a running one alone instead of queueing a second request.
+            when {
+                existing.paused -> {
+                    OfflineDownloads.resume(existing.id)
+                    Toast.makeText(context, "Resuming download", Toast.LENGTH_SHORT).show()
+                }
+                existing.completed -> Toast.makeText(context, "Already downloaded", Toast.LENGTH_SHORT).show()
+                else -> Toast.makeText(context, "Download in progress", Toast.LENGTH_SHORT).show()
+            }
+            sheet = PlayerSheet.NONE
             return
         }
         val audioLanguage = selAudio?.language?.takeIf { it.isNotBlank() } ?: selAudio?.name.orEmpty()
@@ -582,9 +694,9 @@ fun PlayerScreen(id: String, episodeId: String?, startDownload: Boolean = false,
         }
 
         if (buffering || resolving || !ready) {
-            CircularProgressIndicator(
-                color = FxColors.Red,
-                modifier = Modifier.align(Alignment.Center).size(56.dp),
+            NetflixBufferingSpinner(
+                modifier = Modifier.align(Alignment.Center),
+                box = 48.dp,
             )
         }
 
@@ -631,8 +743,8 @@ fun PlayerScreen(id: String, episodeId: String?, startDownload: Boolean = false,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
-                    if (flashLabel?.startsWith("-") == true) AppIcons.Replay10 else AppIcons.Forward10,
-                    null, tint = Color.White, modifier = Modifier.size(26.dp),
+                    if (flashLabel?.startsWith("-") == true) NfIcons.NfRewind10 else NfIcons.NfForward10,
+                    null, tint = Color.White, modifier = Modifier.size(34.dp),
                 )
                 Spacer(Modifier.width(8.dp))
                 Text("${flashLabel.orEmpty().drop(1)} s", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
@@ -647,86 +759,184 @@ fun PlayerScreen(id: String, episodeId: String?, startDownload: Boolean = false,
         }
 
         AnimatedVisibility(controlsVisible && !locked, enter = fadeIn(), exit = fadeOut()) {
-            Column(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f))) {
+            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.35f))) {
+                // top left: back + S#:E# "episode title" (or movie title)
                 Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp),
+                    Modifier.align(Alignment.TopStart).padding(start = 19.dp, top = 13.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Icon(
+                        NfIcons.NfPlayerBack, "Back", tint = Color.White,
+                        modifier = Modifier.size(24.dp).clickable { nav.back() },
+                    )
+                    Spacer(Modifier.width(17.dp))
+                    Text(
+                        headerLabel, color = Color.White,
+                        fontSize = 17.sp, lineHeight = 22.sp, fontWeight = FontWeight.Bold,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 225.dp),
+                    )
+                }
+                // top centre: Not for me / I like this / Love this (48 dp circles, 64 dp centres)
+                Row(
+                    Modifier.align(Alignment.TopCenter).padding(top = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(AppIcons.Back, "Back", tint = Color.White, modifier = Modifier.size(30.dp).clickable { nav.back() })
-                    Text(headerLabel, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f).padding(horizontal = 16.dp), maxLines = 1)
-                    Icon(AppIcons.Cast, "Cast", tint = Color.White, modifier = Modifier.size(26.dp))
-                }
-                Spacer(Modifier.weight(1f))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-                    Icon(AppIcons.Replay10, "Back 10", tint = Color.White, modifier = Modifier.size(44.dp).clickable {
-                        val wv = webRef; wv?.evaluateJavascript("var v=document.querySelector('video'); if(v)v.currentTime=Math.max(0,v.currentTime-10);", null); flashSeek("-10")
-                    })
-                    Spacer(Modifier.width(44.dp))
-                    Icon(if (isPlaying) AppIcons.Pause else AppIcons.Play, "Play/Pause", tint = Color.White, modifier = Modifier.size(64.dp).clickable {
-                        val wv = webRef
-                        if (isPlaying) { wv?.evaluateJavascript("var v=document.querySelector('video'); if(v)v.pause();", null); isPlaying = false } else { wv?.evaluateJavascript("var v=document.querySelector('video'); if(v)v.play();", null); isPlaying = true }
-                        controlsVisible = true
-                    })
-                    Spacer(Modifier.width(44.dp))
-                    Icon(AppIcons.Forward10, "Forward 10", tint = Color.White, modifier = Modifier.size(44.dp).clickable {
-                        val wv = webRef; wv?.evaluateJavascript("var v=document.querySelector('video'); if(v)v.currentTime=v.currentTime+10;", null); flashSeek("+10")
-                    })
-                }
-                Spacer(Modifier.weight(1f))
-                Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 10.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        SeekBar(fraction = if (duration > 0) position.toFloat() / duration else 0f, buffered = 0f, onSeek = { v ->
-                            position = (v * duration).toLong()
-                            val wv = webRef; wv?.evaluateJavascript("var v=document.querySelector('video'); if(v)v.currentTime=${position / 1000.0};", null)
-                            controlsVisible = true
-                        }, modifier = Modifier.weight(1f))
-                        Spacer(Modifier.width(12.dp))
-                        Text(fmt((duration - position).coerceAtLeast(0)), color = Color.White, fontSize = 13.sp)
+                    listOf(
+                        PlayerRatingOpt(-1, NfIcons.NfThumbDown, 24.dp, "Not for me"),
+                        PlayerRatingOpt(1, NfIcons.NfThumbUp, 24.dp, "I like this"),
+                        PlayerRatingOpt(2, NfIcons.NfDoubleThumb, 28.dp, "Love this"),
+                    ).forEach { opt ->
+                        val selected = AppState.liked[id] == opt.v
+                        Box(
+                            Modifier.size(48.dp).clip(CircleShape)
+                                .background(if (selected) Color(0xFF4D4D4D) else Color(0xFF333333))
+                                .clickable { AppState.rate(id, if (selected) null else opt.v) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(opt.icon, opt.desc, tint = Color.White, modifier = Modifier.size(opt.box))
+                        }
                     }
-                    Spacer(Modifier.height(4.dp))
-                    Row(
-                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(18.dp, Alignment.CenterHorizontally),
-                        verticalAlignment = Alignment.CenterVertically,
+                }
+                // top right: cast + playback lock
+                Row(
+                    Modifier.align(Alignment.TopEnd).padding(end = 16.dp, top = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(NfIcons.NfPlayerCast, "Cast", tint = Color.White, modifier = Modifier.size(28.dp))
+                    Spacer(Modifier.width(30.dp))
+                    Icon(
+                        NfIcons.NfPlayerLock, "Lock playback controls", tint = Color.White,
+                        modifier = Modifier.size(24.dp).clickable { locked = true; controlsVisible = true },
+                    )
+                }
+                // left brightness rail: sun + 110 dp tall bar, white fill from bottom
+                Column(
+                    Modifier.align(Alignment.TopStart).padding(start = 11.dp, top = 86.dp).width(44.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Icon(NfIcons.NfSun, "Brightness", tint = Color.White, modifier = Modifier.size(24.dp))
+                    Spacer(Modifier.height(6.dp))
+                    Box(
+                        Modifier.width(44.dp).height(112.dp)
+                            .pointerInput(Unit) {
+                                detectTapGestures { pos -> applyBrightness(1f - pos.y / size.height) }
+                            }
+                            .pointerInput(Unit) {
+                                detectDragGestures { change, _ ->
+                                    change.consume()
+                                    applyBrightness(1f - change.position.y / size.height)
+                                }
+                            },
+                        contentAlignment = Alignment.Center,
                     ) {
-                        BottomAction(AppIcons.Speed, "Speed (${trim(speed)}x)") { sheet = PlayerSheet.SPEED }
-                        BottomAction(AppIcons.LockOpen, "Lock") { locked = true; controlsVisible = true }
-                        if (t?.type == TitleType.SERIES) BottomAction(AppIcons.Episodes, "Episodes") { nav.back() }
-                        BottomAction(AppIcons.Download, "Download") {
-                            if (sniffedStream == null) {
-                                Toast.makeText(context, "Wait for playback to start, then try again.", Toast.LENGTH_SHORT).show()
-                            } else {
-                                openDownloadSheet()
+                        Canvas(Modifier.width(6.dp).fillMaxHeight()) {
+                            val r = CornerRadius(size.width / 2f)
+                            drawRoundRect(Color(0xFF595959), cornerRadius = r)
+                            val fh = size.height * brightness.coerceIn(0f, 1f)
+                            if (fh > 0f) {
+                                drawRoundRect(
+                                    color = Color.White,
+                                    topLeft = Offset(0f, size.height - fh),
+                                    size = Size(size.width, fh),
+                                    cornerRadius = r,
+                                )
                             }
                         }
-                        BottomAction(AppIcons.HighQuality, "Quality ($qualityLabel)") { sheet = PlayerSheet.QUALITY }
-                        BottomAction(AppIcons.Subtitles, "Audio & Subtitles") { sheet = PlayerSheet.TRACKS }
-                        if (t?.type == TitleType.SERIES && episodeIndex >= 0 && episodeIndex < episodes.lastIndex) {
-                            BottomAction(AppIcons.SkipNext, "Next Ep.") {
-                                episodes.getOrNull(episodeIndex + 1)?.let { ep ->
-                                    saveProgress()
-                                    AppState.beginPlayback(id, ep.id)
-                                    episodeIndex++
-                                    playId = ep.id
-                                    ready = false
-                                    resolving = true
-                                    resumedFor = null
-                                    position = 0L
-                                    duration = 0L
-                                    isPlaying = false
-                                    buffering = true
-                                    speed = 1f
-                                    audioTracks = emptyList()
-                                    textTracks = emptyList()
-                                    curAudio = -1
-                                    curText = -1
-                                    completedCleared = false
-                                    lastSavedPlay = null
-                                    lastSaveAt = 0L
-                                    sniffedStream = null
-                                    qualities = emptyList()
-                                    curQuality = -1
-                                }
+                    }
+                }
+                // centre transport: 84 dp tap boxes with 102 dp gaps (186 dp centres)
+                Row(
+                    Modifier.align(Alignment.Center).padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(102.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        Modifier.size(84.dp).clickable {
+                            val wv = webRef
+                            wv?.evaluateJavascript("var v=document.querySelector('video'); if(v)v.currentTime=Math.max(0,v.currentTime-10);", null)
+                            flashSeek("-10")
+                        },
+                        contentAlignment = Alignment.Center,
+                    ) { Icon(NfIcons.NfRewind10, "Back 10", tint = Color.White, modifier = Modifier.size(40.dp)) }
+                    Box(
+                        Modifier.size(84.dp).clickable {
+                            val wv = webRef
+                            if (isPlaying) {
+                                wv?.evaluateJavascript("var v=document.querySelector('video'); if(v)v.pause();", null)
+                                isPlaying = false
+                            } else {
+                                wv?.evaluateJavascript("var v=document.querySelector('video'); if(v)v.play();", null)
+                                isPlaying = true
+                            }
+                            controlsVisible = true
+                        },
+                        contentAlignment = Alignment.Center,
+                    ) { NetflixPlayPauseIcon(isPlaying = isPlaying, box = 62.dp) }
+                    Box(
+                        Modifier.size(84.dp).clickable {
+                            val wv = webRef
+                            wv?.evaluateJavascript("var v=document.querySelector('video'); if(v)v.currentTime=v.currentTime+10;", null)
+                            flashSeek("+10")
+                        },
+                        contentAlignment = Alignment.Center,
+                    ) { Icon(NfIcons.NfForward10, "Forward 10", tint = Color.White, modifier = Modifier.size(40.dp)) }
+                }
+                // bottom: red-knob seek bar + remaining time, then the real action row
+                // (measured on the phone's 2340x1080 landscape player: seek row
+                //  centre 79 dp above the bottom, action ink centre 34 dp above,
+                //  114 dp equal gaps between Clip / Speed / Audio & Subtitles).
+                Column(
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                        .padding(horizontal = 25.dp).padding(bottom = 14.5.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        SeekBar(
+                            fraction = if (duration > 0) position.toFloat() / duration else 0f,
+                            buffered = 0f,
+                            onSeek = { v ->
+                                position = (v * duration).toLong()
+                                val wv = webRef; wv?.evaluateJavascript("var v=document.querySelector('video'); if(v)v.currentTime=${position / 1000.0};", null)
+                                controlsVisible = true
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        Spacer(Modifier.width(20.dp))
+                        Text(
+                            fmt((duration - position).coerceAtLeast(0)),
+                            color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    val hasEpisodesAction = t?.type == TitleType.SERIES
+                    val hasNextEpAction = hasEpisodesAction && episodeIndex >= 0 && episodeIndex < episodes.lastIndex
+                    val actionCount = 3 + (if (hasEpisodesAction) 1 else 0) + (if (hasNextEpAction) 1 else 0)
+                    val actionGap = when (actionCount) {
+                        3 -> 111.dp
+                        4 -> 64.dp
+                        else -> 40.dp
+                    }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(actionGap, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        BottomAction(NfIcons.NfClipIcon, "Clip") {
+                            Toast.makeText(context, "Clip", Toast.LENGTH_SHORT).show()
+                        }
+                        BottomAction(NfIcons.NfSpeedIcon, "Speed (${trim(speed)}x)") { sheet = PlayerSheet.SPEED }
+                        if (hasEpisodesAction) BottomAction(NfIcons.NfEpisodesIcon, "Episodes") {
+                            panelSeason = currentSeasonNo
+                            panelEpisodes = episodes
+                            panelLoading = false
+                            seasonPickerOpen = false
+                            episodesOpen = true
+                        }
+                        BottomAction(NfIcons.NfSubtitlesIcon, "Audio & Subtitles") { sheet = PlayerSheet.TRACKS }
+                        if (hasNextEpAction) {
+                            BottomAction(NfIcons.NfNextEpIcon, "Next Ep.") {
+                                switchEpisode(episodes, episodeIndex + 1, currentSeasonNo)
                             }
                         }
                     }
@@ -737,7 +947,7 @@ fun PlayerScreen(id: String, episodeId: String?, startDownload: Boolean = false,
         if (locked) {
             AnimatedVisibility(controlsVisible, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.align(Alignment.BottomCenter)) {
                 Column(Modifier.padding(bottom = 32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Box(Modifier.size(52.dp).clip(CircleShape).border(1.5.dp, Color.White, CircleShape).clickable { locked = false }, contentAlignment = Alignment.Center) { Icon(AppIcons.Lock, "Unlock", tint = Color.White) }
+                    Box(Modifier.size(52.dp).clip(CircleShape).border(1.5.dp, Color.White, CircleShape).clickable { locked = false }, contentAlignment = Alignment.Center) { Icon(NfIcons.NfPlayerLock, "Unlock", tint = Color.White, modifier = Modifier.size(26.dp)) }
                     Text("Screen Locked", color = Color.White, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
                     Text("Tap to unlock", color = FxColors.TextSecondary, fontSize = 11.sp)
                 }
@@ -835,6 +1045,11 @@ fun PlayerScreen(id: String, episodeId: String?, startDownload: Boolean = false,
                     }
                 }
                 Spacer(Modifier.height(20.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally)) {
+                    PlayerQualityChip("Quality ($qualityLabel)", false) { sheet = PlayerSheet.QUALITY }
+                    PlayerQualityChip("Download", false) { openDownloadSheet() }
+                }
+                Spacer(Modifier.height(14.dp))
                 Box(
                     Modifier
                         .heightIn(min = 44.dp)
@@ -901,6 +1116,260 @@ fun PlayerScreen(id: String, episodeId: String?, startDownload: Boolean = false,
                         .padding(horizontal = 34.dp, vertical = 10.dp),
                 )
             }
+        }
+
+        // In-player Episodes panel (episodes button) + season picker overlay.
+        BackHandler(enabled = episodesOpen) {
+            if (seasonPickerOpen) seasonPickerOpen = false
+            else {
+                episodesOpen = false
+                controlsVisible = true
+            }
+        }
+        if (episodesOpen) {
+            val seasons = t?.seasons.orEmpty()
+            EpisodesPanel(
+                chipLabel = if (panelSeason <= 1) t?.name.orEmpty() else "${t?.name.orEmpty()} $panelSeason",
+                episodes = panelEpisodes,
+                loading = panelLoading,
+                currentPlayId = playId,
+                currentPosition = position,
+                currentDuration = duration,
+                progressFor = { ep -> AppState.resumeFraction(id, ep.id) ?: 0f },
+                onBack = {
+                    episodesOpen = false
+                    seasonPickerOpen = false
+                    controlsVisible = true
+                },
+                onChip = { seasonPickerOpen = true },
+                onPlay = { idx ->
+                    val ep = panelEpisodes.getOrNull(idx)
+                    if (ep != null) {
+                        val fromSeason = panelSeason
+                        val list = panelEpisodes
+                        seasonPickerOpen = false
+                        episodesOpen = false
+                        controlsVisible = true
+                        if (ep.id != playId) switchEpisode(list, idx, fromSeason)
+                    }
+                },
+            )
+            if (seasonPickerOpen) {
+                SeasonPickerOverlay(
+                    titleName = t?.name.orEmpty(),
+                    seasons = seasons,
+                    selectedSeason = panelSeason,
+                    onPick = { s ->
+                        seasonPickerOpen = false
+                        if (s.number != panelSeason) {
+                            panelSeason = s.number
+                            panelEpisodes = emptyList()
+                            panelLoading = true
+                            scope.launch {
+                                val eps = runCatching { Repository.seasonEpisodes(id, s.id) }
+                                    .getOrElse { emptyList() }
+                                if (panelSeason == s.number) {
+                                    panelEpisodes = eps
+                                    panelLoading = false
+                                }
+                            }
+                        }
+                    },
+                    onCancel = { seasonPickerOpen = false },
+                )
+            }
+        }
+    }
+}
+
+/** Real player Episodes page: back arrow, season chip, horizontal episode cards. */
+@Composable
+private fun EpisodesPanel(
+    chipLabel: String,
+    episodes: List<Episode>,
+    loading: Boolean,
+    currentPlayId: String?,
+    currentPosition: Long,
+    currentDuration: Long,
+    progressFor: (Episode) -> Float,
+    onBack: () -> Unit,
+    onChip: () -> Unit,
+    onPlay: (Int) -> Unit,
+) {
+    Box(
+        Modifier.fillMaxSize().background(Color.Black)
+            .pointerInput(Unit) { detectTapGestures { } },
+    ) {
+        Box(
+            Modifier.align(Alignment.TopStart).padding(start = 2.dp).size(width = 52.dp, height = 56.dp)
+                .clip(RoundedCornerShape(4.dp)).clickable(onClick = onBack),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(NfIcons.NfPlayerBack, "Navigate up", tint = Color.White, modifier = Modifier.size(21.dp))
+        }
+        Row(
+            Modifier.align(Alignment.TopEnd).padding(end = 16.dp, top = 8.dp).height(47.dp)
+                .clip(RoundedCornerShape(5.dp)).background(Color(0xFF333333))
+                .clickable(onClick = onChip).padding(start = 16.dp, end = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(chipLabel, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            Spacer(Modifier.width(16.dp))
+            Icon(AppIcons.ChevronDown, "Seasons", tint = Color.White, modifier = Modifier.size(20.dp))
+        }
+        LazyRow(
+            modifier = Modifier.fillMaxSize().padding(top = 63.dp),
+            contentPadding = PaddingValues(start = 8.dp),
+        ) {
+            itemsIndexed(episodes, key = { _, e -> e.id }) { index, ep ->
+                EpisodePanelCard(
+                    episode = ep,
+                    isCurrent = ep.id == currentPlayId,
+                    progress = if (ep.id == currentPlayId) {
+                        if (currentDuration > 0) {
+                            (currentPosition.toFloat() / currentDuration).coerceIn(0f, 1f)
+                        } else 0f
+                    } else progressFor(ep),
+                    onClick = { onPlay(index) },
+                )
+            }
+        }
+        if (loading && episodes.isEmpty()) {
+            CircularProgressIndicator(
+                color = FxColors.Red,
+                strokeWidth = 3.dp,
+                modifier = Modifier.align(Alignment.Center).size(36.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun EpisodePanelCard(
+    episode: Episode,
+    isCurrent: Boolean,
+    progress: Float,
+    onClick: () -> Unit,
+) {
+    Column(
+        Modifier.width(215.dp).padding(horizontal = 10.dp).padding(top = 10.dp)
+            .clickable(onClick = onClick),
+    ) {
+        Box(
+            Modifier.width(195.dp).height(110.dp).clip(RoundedCornerShape(4.dp))
+                .background(Color(0xFF141414)),
+        ) {
+            AsyncImage(
+                model = episode.still,
+                contentDescription = episode.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+            if (!isCurrent) {
+                Box(
+                    Modifier.align(Alignment.Center).size(36.dp).clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.45f))
+                        .border(1.7.dp, Color.White, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(AppIcons.Play, "Play Episode", tint = Color.White, modifier = Modifier.size(15.dp))
+                }
+            }
+            if (progress > 0.001f) {
+                Box(
+                    Modifier.align(Alignment.BottomStart).fillMaxWidth(progress).height(2.dp)
+                        .background(FxColors.Red),
+                )
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(Modifier.width(195.dp), verticalAlignment = Alignment.Top) {
+            Text(
+                "${episode.number}. ${episode.title}",
+                color = Color(0xFFE6E6E6),
+                fontSize = 15.sp,
+                lineHeight = 21.sp,
+                letterSpacing = (-0.2).sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) {
+                Icon(NfIcons.NfDownloadLine, "Download", tint = Color(0xFFE6E6E6), modifier = Modifier.size(24.dp))
+            }
+        }
+        Spacer(Modifier.height(7.dp))
+        Box(Modifier.width(195.dp).height(1.dp).background(Color(0xFF292929)))
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "${episode.durationMin}m",
+            color = Color(0xFFB3B3B3),
+            fontSize = 11.sp,
+            lineHeight = 14.sp,
+            fontWeight = FontWeight.Medium,
+        )
+        Spacer(Modifier.height(7.dp))
+        Text(
+            episode.synopsis,
+            color = Color(0xFFB3B3B3),
+            fontSize = 13.sp,
+            lineHeight = 15.5.sp,
+            maxLines = 5,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.width(195.dp),
+        )
+    }
+}
+
+/** Season dropdown over the Episodes panel: centred season names + white X. */
+@Composable
+private fun SeasonPickerOverlay(
+    titleName: String,
+    seasons: List<Season>,
+    selectedSeason: Int,
+    onPick: (Season) -> Unit,
+    onCancel: () -> Unit,
+) {
+    Box(
+        Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.80f))
+            .pointerInput(Unit) { detectTapGestures { } },
+    ) {
+        Column(
+            Modifier.align(Alignment.TopCenter).padding(top = 90.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            seasons.forEachIndexed { idx, s ->
+                val selected = s.number == selectedSeason
+                val label = if (s.number <= 1) titleName else "$titleName ${s.number}"
+                val shade = when {
+                    selected -> Color(0xFFE6E6E6)
+                    idx == 1 -> Color(0xFFB3B3B3)
+                    idx == 2 -> Color(0xFF9A9A9A)
+                    idx == 3 -> Color(0xFF6A6A6A)
+                    else -> Color(0xFF4A4A4A)
+                }
+                Box(
+                    Modifier.width(248.dp).height(52.dp).clickable { onPick(s) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        label,
+                        color = shade,
+                        fontSize = if (selected) 24.sp else 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
+        }
+        Box(
+            Modifier.align(Alignment.BottomCenter).padding(bottom = 20.dp).size(64.dp)
+                .clip(CircleShape).background(Color.White).clickable(onClick = onCancel),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(AppIcons.Close, "Cancel", tint = Color.Black, modifier = Modifier.size(26.dp))
         }
     }
 }
@@ -1129,9 +1598,9 @@ private fun SheetOption(label: String, selected: Boolean, onClick: () -> Unit) {
 @Composable
 private fun BottomAction(icon: ImageVector, label: String, onClick: () -> Unit) {
     Row(Modifier.clip(RoundedCornerShape(4.dp)).clickable(onClick = onClick).padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        Icon(icon, null, tint = Color.White, modifier = Modifier.size(22.dp))
+        Icon(icon, null, tint = Color.White, modifier = Modifier.size(20.dp))
         Spacer(Modifier.width(6.dp))
-        Text(label, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Text(label, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1)
     }
 }
 
@@ -1139,16 +1608,16 @@ private fun BottomAction(icon: ImageVector, label: String, onClick: () -> Unit) 
 private fun SeekBar(fraction: Float, buffered: Float, onSeek: (Float) -> Unit, modifier: Modifier = Modifier) {
     var dragging by remember { mutableStateOf<Float?>(null) }
     val shown = (dragging ?: fraction).coerceIn(0f, 1f)
-    androidx.compose.foundation.Canvas(
+    Canvas(
         modifier.height(32.dp).pointerInput(Unit) { detectTapGestures { onSeek((it.x / size.width).coerceIn(0f, 1f)) } }
             .pointerInput(Unit) { detectHorizontalDragGestures(onDragStart = { dragging = (it.x / size.width).coerceIn(0f, 1f) }, onDragEnd = { dragging?.let(onSeek); dragging = null }, onDragCancel = { dragging = null }) { change, _ -> dragging = (change.position.x / size.width).coerceIn(0f, 1f) } },
     ) {
+        // Real phone frame: 4 dp #666 track, red fill, 22 dp red knob.
         val y = size.height / 2
-        val h = 3.dp.toPx()
-        drawRoundRect(Color(0x55FFFFFF), androidx.compose.ui.geometry.Offset(0f, y - h / 2), androidx.compose.ui.geometry.Size(size.width, h), androidx.compose.ui.geometry.CornerRadius(h))
-        drawRoundRect(Color(0x99FFFFFF), androidx.compose.ui.geometry.Offset(0f, y - h / 2), androidx.compose.ui.geometry.Size(size.width * buffered.coerceIn(0f, 1f), h), androidx.compose.ui.geometry.CornerRadius(h))
-        drawRoundRect(FxColors.Red, androidx.compose.ui.geometry.Offset(0f, y - h / 2), androidx.compose.ui.geometry.Size(size.width * shown, h), androidx.compose.ui.geometry.CornerRadius(h))
-        drawCircle(FxColors.Red, (if (dragging != null) 10.dp else 7.dp).toPx(), androidx.compose.ui.geometry.Offset(size.width * shown, y))
+        val h = 4.dp.toPx()
+        drawRoundRect(Color(0xFF666666), Offset(0f, y - h / 2), Size(size.width, h), CornerRadius(h))
+        drawRoundRect(FxColors.Red, Offset(0f, y - h / 2), Size(size.width * shown, h), CornerRadius(h))
+        drawCircle(FxColors.Red, (if (dragging != null) 12.dp else 11.dp).toPx(), Offset(size.width * shown, y))
     }
 }
 

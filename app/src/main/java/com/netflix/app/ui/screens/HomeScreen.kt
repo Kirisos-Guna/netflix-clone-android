@@ -7,6 +7,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
@@ -24,11 +25,15 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -42,14 +47,21 @@ import com.netflix.app.data.TitleType
 import com.netflix.app.ui.Nav
 import com.netflix.app.ui.components.*
 import com.netflix.app.ui.theme.FxColors
+import com.netflix.app.ui.theme.NetflixWidthScale
 import kotlinx.coroutines.launch
 
 @Composable
 fun HomeScreen(nav: Nav, filter: TitleType? = null, genre: String? = null, onBack: (() -> Unit)? = null) {
+    NetflixWidthScale { HomeScreenBody(nav, filter, genre, onBack) }
+}
+
+@Composable
+private fun HomeScreenBody(nav: Nav, filter: TitleType? = null, genre: String? = null, onBack: (() -> Unit)? = null) {
     val listState = rememberLazyListState()
     var showCategories by remember { mutableStateOf(false) }
     var cwSheet by remember { mutableStateOf<com.netflix.app.data.Title?>(null) }
     val scope = rememberCoroutineScope()
+    val activeProfile = currentProfile()
 
     LaunchedEffect(Unit) {
         Repository.loadHome()
@@ -131,6 +143,13 @@ fun HomeScreen(nav: Nav, filter: TitleType? = null, genre: String? = null, onBac
         deduped + genreRows
     }
     val hero = rows.firstOrNull { it.style != RowStyle.CONTINUE }?.items?.firstOrNull()
+    // The web feed carries ids only, so the hero starts with empty genres.
+    // Pull its post once; cache is a snapshot state map, so the meta line
+    // ("Film • genre • genre") fills in as soon as the detail lands.
+    val liveHero = hero?.let { Repository.byId(it.id) ?: it }
+    if (hero != null) {
+        LaunchedEffect(hero.id) { Repository.ensure(hero.id) }
+    }
 
     // The home is the NetMirror site's feed. No feed means no session (or the
     // site is unreachable) ? show the sign-in gate instead of cached/genre
@@ -138,6 +157,9 @@ fun HomeScreen(nav: Nav, filter: TitleType? = null, genre: String? = null, onBac
     val feedRows = Repository.rows.filter { it.style != RowStyle.CONTINUE }
     val needsSignIn = feedRows.isEmpty() && !Repository.loading.value
 
+    val topScrolled by remember {
+        derivedStateOf { listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 40 }
+    }
     var chipsVisible by remember { mutableStateOf(true) }
     var lastIndex by remember { mutableIntStateOf(0) }
     var lastOffset by remember { mutableIntStateOf(0) }
@@ -153,7 +175,46 @@ fun HomeScreen(nav: Nav, filter: TitleType? = null, genre: String? = null, onBac
 
     if (onBack != null) BackHandler { onBack() }
 
-    Box(Modifier.fillMaxSize()) {
+    Box(
+        Modifier.fillMaxSize().drawBehind {
+            // Real Netflix home backdrop (samples off the phone screenshot):
+            // #0C0C0C at the top easing to pure black at 640 dp, then a
+            // grey-white corner glow anchored at the top-right. The glow is
+            // two elliptical radials — a tight 185x300 dp core and a wide
+            // 420x1600 dp tail so it hugs the corner and runs down the edge.
+            drawRect(
+                brush = Brush.verticalGradient(
+                    colors = listOf(Color(0xFF0C0C0C), Color(0xFF000000)),
+                    startY = 0f,
+                    endY = 640.dp.toPx(),
+                ),
+            )
+            withTransform({
+                scale(1f, 1600f / 420f, pivot = Offset(size.width, 0f))
+            }) {
+                drawRect(
+                    brush = Brush.radialGradient(
+                        0f to Color(0x0EFFFFFF),
+                        1f to Color(0x00FFFFFF),
+                        center = Offset(size.width, 0f),
+                        radius = 420.dp.toPx(),
+                    ),
+                )
+            }
+            withTransform({
+                scale(1f, 300f / 185f, pivot = Offset(size.width, 0f))
+            }) {
+                drawRect(
+                    brush = Brush.radialGradient(
+                        0f to Color(0x2FFFFFFF),
+                        1f to Color(0x00FFFFFF),
+                        center = Offset(size.width, 0f),
+                        radius = 185.dp.toPx(),
+                    ),
+                )
+            }
+        },
+    ) {
         if (needsSignIn) {
             SignInGate(nav)
         } else if (hero == null) {
@@ -218,6 +279,7 @@ fun HomeScreen(nav: Nav, filter: TitleType? = null, genre: String? = null, onBac
             if (!needsSignIn) TopBar(
                 filter = filter, genre = genre, onBack = onBack, nav = nav,
                 chipsVisible = chipsVisible, onCategories = { showCategories = true },
+                scrolled = topScrolled,
             )
         } else {
             LazyColumn(
@@ -227,8 +289,8 @@ fun HomeScreen(nav: Nav, filter: TitleType? = null, genre: String? = null, onBac
             ) {
                 item {
                     Column {
-                        Spacer(Modifier.statusBarsPadding().height(148.dp))
-                        HeroCard(hero, nav)
+                        Spacer(Modifier.statusBarsPadding().height(120.dp))
+                        HeroCard(liveHero ?: hero, nav)
                     }
                 }
                 items(rows, key = { it.title }) { row ->
@@ -236,10 +298,10 @@ fun HomeScreen(nav: Nav, filter: TitleType? = null, genre: String? = null, onBac
                         RowStyle.CONTINUE -> {
                             val cw = AppState.continueWatching()
                             if (cw.isNotEmpty()) {
-                                SectionHeader(row.title)
+                                SectionHeader("Continue Watching for\n${activeProfile.name}")
                                 LazyRow(
                                     contentPadding = PaddingValues(horizontal = 12.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     items(cw, key = { it.title.id }) { item ->
                                         ContinueCard(item, { nav.play(item.title.id) }, { nav.detail(item.title.id) }, onMore = { cwSheet = item.title })
@@ -271,6 +333,7 @@ fun HomeScreen(nav: Nav, filter: TitleType? = null, genre: String? = null, onBac
             TopBar(
                 filter = filter, genre = genre, onBack = onBack, nav = nav,
                 chipsVisible = chipsVisible, onCategories = { showCategories = true },
+                scrolled = topScrolled,
             )
         }
     }
@@ -349,10 +412,16 @@ private fun TopBar(
     nav: Nav,
     chipsVisible: Boolean,
     onCategories: () -> Unit,
+    scrolled: Boolean = false,
 ) {
-    Column(Modifier.fillMaxWidth().background(Color.Black).statusBarsPadding()) {
+    // Transparent at the top so the backdrop's top-right glow shows behind
+    // the logo, title and icons; turns solid black once the list scrolls.
+    Column(
+        Modifier.fillMaxWidth().background(if (scrolled) Color.Black else Color.Transparent)
+            .statusBarsPadding(),
+    ) {
         Row(
-            Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 16.dp),
+            Modifier.fillMaxWidth().height(44.dp).padding(start = 17.dp, end = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (onBack != null) {
@@ -369,24 +438,24 @@ private fun TopBar(
                     modifier = Modifier.weight(1f),
                 )
             } else {
-                NMark(height = 28.dp)
-                Spacer(Modifier.width(10.dp))
-                Text("Home", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                // Real home header: tall red N, 24sp Netflix Sans Bold "Home",
+                // cast / download / bell glyphs traced from the phone frame.
+                NMark(height = 39.dp)
+                Spacer(Modifier.width(14.dp))
+                Text("Home", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
             }
-            if (onBack != null) {
-                Icon(AppIcons.Cast, "Cast", tint = Color.White, modifier = Modifier.size(24.dp))
-                Spacer(Modifier.width(22.dp))
-            }
-            Icon(AppIcons.Download, "Downloads", tint = Color.White, modifier = Modifier.size(26.dp).clickable { nav.downloads() })
+            Icon(AppIcons.NfCast, "Cast", tint = Color.White, modifier = Modifier.size(24.dp))
             Spacer(Modifier.width(22.dp))
-            Icon(AppIcons.Bell, "Notifications", tint = Color.White, modifier = Modifier.size(26.dp))
+            Icon(AppIcons.NfDownload, "Downloads", tint = Color.White, modifier = Modifier.size(24.dp).clickable { nav.downloads() })
+            Spacer(Modifier.width(20.dp))
+            Icon(AppIcons.NfBell, "Notifications", tint = Color.White, modifier = Modifier.size(24.dp))
         }
         AnimatedVisibility(chipsVisible, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
             Row(
                 Modifier.fillMaxWidth()
                     .horizontalScroll(rememberScrollState())
-                    .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    .padding(start = 16.dp, end = 16.dp, top = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (onBack != null) {
@@ -394,9 +463,13 @@ private fun TopBar(
                     if (genre != null) Chip(genre, selected = true) {}
                     Chip("All Categories", trailing = true) { onCategories() }
                 } else {
+                    // Real chip row (scrolled on the phone): Holidays, Shows,
+                    // Movies, Games, New & Hot, Categories. 48 dp pills, 11 dp
+                    // corners, 14sp Netflix Sans Bold at 74% white.
+                    Chip("Holidays") { nav.browse("all", "Family") }
                     Chip("Shows") { nav.browse("tv") }
                     Chip("Movies") { nav.browse("movies") }
-                    Chip("Holidays") { nav.browse("all", "Family") }
+                    Chip("Games") { onCategories() }
                     Chip("New & Hot") { nav.newHot() }
                     Chip("Categories", trailing = true) { onCategories() }
                 }
@@ -408,73 +481,94 @@ private fun TopBar(
 @Composable
 fun Chip(text: String, selected: Boolean = false, trailing: Boolean = false, onClick: () -> Unit) {
     Row(
-        Modifier.clip(RoundedCornerShape(8.dp))
-            .background(if (selected) Color(0xFF4D4D4D) else Color(0xFF2B2B2B))
+        Modifier.height(48.dp).clip(RoundedCornerShape(11.dp))
+            .background(if (selected) Color(0xFF5A5A5A) else Color(0x1AFFFFFF))
+            .then(
+                if (selected) Modifier else Modifier.border(1.dp, Color(0x1CFFFFFF), RoundedCornerShape(11.dp)),
+            )
             .clickable(onClick = onClick)
-            .padding(horizontal = 18.dp, vertical = 9.dp),
+            .padding(start = 16.dp, end = if (trailing) 22.dp else 16.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(text, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-        if (trailing) Icon(AppIcons.ChevronDown, null, tint = Color.White, modifier = Modifier.size(18.dp))
+        Text(text, color = Color.White.copy(alpha = 0.74f), fontSize = 14.4.sp, fontWeight = FontWeight.Bold)
+        if (trailing) {
+            Spacer(Modifier.width(15.dp))
+            Icon(
+                AppIcons.ChipCaret, null, tint = Color.White.copy(alpha = 0.74f),
+                modifier = Modifier.size(width = 11.3.dp, height = 5.7.dp),
+            )
+        }
     }
 }
 
 @Composable
 private fun HeroCard(t: Title, nav: Nav) {
     val inList = t.id in AppState.myList
+    // Original hero card measured on the phone: 20 dp side margins, 320x478 dp
+    // on a 360 dp screen (ratio 0.669), 12 dp corners, 16 dp inner padding,
+    // 40 dp tall buttons with a 16 dp gap.
     Box(
-        Modifier.padding(horizontal = 16.dp).fillMaxWidth().aspectRatio(0.66f)
-            .shadow(18.dp, RoundedCornerShape(14.dp))
-            .clip(RoundedCornerShape(14.dp))
+        Modifier.padding(horizontal = 20.dp).fillMaxWidth().aspectRatio(0.6695f)
+            .shadow(16.dp, RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(12.dp))
             .clickable { nav.detail(t.id) },
     ) {
         Poster(t.poster, Modifier.fillMaxSize(), 0.dp)
         Box(
             Modifier.fillMaxSize().background(
-                Brush.verticalGradient(0.5f to Color.Transparent, 1f to Color.Black.copy(alpha = 0.94f)),
+                Brush.verticalGradient(
+                    0f to Color.Transparent,
+                    0.38f to Color.Transparent,
+                    0.66f to Color.Black.copy(alpha = 0.86f),
+                    1f to Color.Black.copy(alpha = 0.98f),
+                ),
             ),
         )
         Column(
             Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(16.dp),
             horizontalAlignment = Alignment.Start,
         ) {
-            if (t.top10Rank != null) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Top10Badge()
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        "#${t.top10Rank} in ${if (t.type == TitleType.SERIES) "Shows" else "Movies"} Today",
-                        color = Color.White,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-                Spacer(Modifier.height(12.dp))
+            val metaParts = buildList {
+                add(if (t.type == TitleType.MOVIE) "Film" else "Series")
+                t.genres.take(2).forEach { add(it) }
             }
+            Text(
+                metaParts.joinToString("  •  "),
+                color = Color(0xFFBFBFBF),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(13.dp))
             Row(
-                Modifier.fillMaxWidth().height(46.dp).clip(RoundedCornerShape(6.dp)).background(Color.White)
-                    .clickable { nav.play(t.id) },
+                Modifier.fillMaxWidth().height(40.dp).clip(RoundedCornerShape(6.dp)).background(Color.White)
+                    .clickable { nav.play(t.id) }
+                    .padding(end = 4.7.dp),
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(AppIcons.Play, null, tint = Color.Black, modifier = Modifier.size(28.dp))
-                Spacer(Modifier.width(6.dp))
+                Icon(AppIcons.Play, null, tint = Color.Black, modifier = Modifier.size(34.dp))
+                Spacer(Modifier.width(2.dp))
                 Text(
                     if (t.type == TitleType.MOVIE) "Play Movie" else "Play",
-                    color = Color.Black, fontSize = 16.sp, fontWeight = FontWeight.Bold,
+                    color = Color.Black, fontSize = 16.4.sp, fontWeight = FontWeight.Bold,
                 )
             }
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(16.dp))
             Row(
-                Modifier.fillMaxWidth().height(46.dp).clip(RoundedCornerShape(6.dp))
-                    .background(Color(0xFF2A2A2A).copy(alpha = 0.9f))
-                    .clickable { AppState.toggleMyList(t.id) },
+                Modifier.fillMaxWidth().height(40.dp).clip(RoundedCornerShape(6.dp))
+                    .background(Color(0xFF383838))
+                    .clickable { AppState.toggleMyList(t.id) }
+                    .padding(end = 2.dp),
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(if (inList) AppIcons.Check else AppIcons.Add, null, tint = Color.White, modifier = Modifier.size(24.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("My List", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                NetflixMyListIcon(inList = inList, box = 24.dp)
+                Spacer(Modifier.width(6.dp))
+                Text("My List", color = Color.White, fontSize = 16.3.sp, fontWeight = FontWeight.Bold)
             }
         }
     }

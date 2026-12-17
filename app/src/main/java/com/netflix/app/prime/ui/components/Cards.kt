@@ -51,9 +51,9 @@ import com.netflix.app.prime.ui.theme.SB
 private val CardShape = RoundedCornerShape(8.dp)
 
 @Composable
-fun RailHeader(title: String, chevron: Boolean = true) {
+fun RailHeader(title: String, chevron: Boolean = true, fontSize: Int = 20) {
     Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(title, color = SB.Header, fontSize = 20.sp, fontWeight = FontWeight.Normal)
+        Text(title, color = SB.Header, fontSize = fontSize.sp, fontWeight = FontWeight.Normal)
         if (chevron) Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = SB.Header, modifier = Modifier.size(26.dp))
     }
 }
@@ -65,7 +65,12 @@ fun RailView(rail: Rail, onOpen: (String) -> Unit, onPlay: (String) -> Unit, onR
     var sheetFor by remember { mutableStateOf<Title?>(null) }
     sheetFor?.let { ContinueSheet(it, onDismiss = { sheetFor = null }, onOpen = onOpen, onPlay = onPlay, onRestart = onRestart) }
     Column(Modifier.padding(top = 24.dp)) {
-        RailHeader(rail.title, chevron = rail.style != RailStyle.Continue)
+        // Continue watching's header is smaller than the catalogue rail titles.
+        RailHeader(
+            rail.title,
+            chevron = rail.style != RailStyle.Continue,
+            fontSize = if (rail.style == RailStyle.Continue) 16 else 20,
+        )
         Spacer(Modifier.height(12.dp))
         LazyRow(
             contentPadding = PaddingValues(horizontal = 16.dp),
@@ -135,7 +140,7 @@ fun Top10Card(rank: Int, t: Title, onClick: () -> Unit) {
         Text(
             "$rank",
             color = SB.Header,
-            style = TextStyle(fontSize = 110.sp, fontWeight = FontWeight.Black, drawStyle = Stroke(width = 5f), letterSpacing = (-8).sp),
+            style = TextStyle(fontSize = 110.sp, fontWeight = FontWeight.Black, drawStyle = Stroke(width = 5f), letterSpacing = (-8).sp, fontFamily = com.netflix.app.ui.theme.AppFont),
             modifier = Modifier.offset(y = 22.dp),
         )
         PortraitCard(t, width = 117.dp, onClick = onClick)
@@ -151,30 +156,41 @@ fun ContinueCard(t: Title, onMore: () -> Unit, onPlay: () -> Unit) {
         ?.episodes?.firstOrNull { it.number == episode }?.minutes
     val total = if (t.kind == Kind.Movie) t.minutes else (epMinutes ?: 40)
     val left = (total * (1 - p)).toInt().coerceAtLeast(0)
-    Column(Modifier.width(220.dp)) {
-        PosterArt(
-            // Continue cards stay 16:9, so use the site's landscape still rather
-            // than the portrait key art used by the poster rails.
-            t.copy(poster = com.netflix.app.prime.data.PrimeSite.poster(t.id)),
+    // Original Prime app sizes: 185 dp wide 16:9 cards — two fit across a
+    // 411 dp screen with the 16 dp rail padding and 8 dp gap.
+    Column(Modifier.width(185.dp)) {
+        Box(
             Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(CardShape).clickable(onClick = onPlay),
-            titleSize = 22.sp, tag = t.tag, titlePos = TitlePos.CenterStart,
-        )
-        Spacer(Modifier.height(6.dp))
-        Box(Modifier.fillMaxWidth().padding(horizontal = 2.dp).height(4.dp).clip(RoundedCornerShape(2.dp)).background(SB.Surface2)) {
-            Box(Modifier.fillMaxWidth(p).height(4.dp).clip(RoundedCornerShape(2.dp)).background(Color.White))
+        ) {
+            PosterArt(
+                // Continue cards stay 16:9, so use the site's landscape still rather
+                // than the portrait key art used by the poster rails.
+                t.copy(poster = com.netflix.app.prime.data.PrimeSite.poster(t.id)),
+                Modifier.fillMaxSize(),
+                titleSize = 20.sp, tag = t.tag, titlePos = TitlePos.CenterStart,
+            )
+            // Progress bar along the artwork's bottom edge, as on the app:
+            // translucent track with the watched part solid white, clipped by
+            // the card's rounded corners.
+            Box(
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(4.dp)
+                    .background(Color(0x33FFFFFF)),
+            ) {
+                Box(Modifier.fillMaxWidth(p).height(4.dp).background(Color.White))
+            }
         }
         Spacer(Modifier.height(10.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (t.kind == Kind.Series) {
                 Text("S$season E$episode", color = Color.White, fontSize = 15.sp)
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(10.dp))
             }
             Text(
                 if (left >= 60) "${left / 60}h ${left % 60}m left" else "$left min left",
                 color = SB.TextDim, fontSize = 15.sp,
             )
             Spacer(Modifier.weight(1f))
-            Icon(Icons.Filled.MoreVert, "More options", tint = Color.White, modifier = Modifier.clip(CircleShape).clickable(onClick = onMore).padding(4.dp))
+            Icon(Icons.Filled.MoreVert, "More options", tint = Color.White, modifier = Modifier.size(18.dp).clip(CircleShape).clickable(onClick = onMore))
         }
     }
 }

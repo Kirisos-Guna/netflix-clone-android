@@ -1,4 +1,6 @@
-﻿package com.netflix.app.ui.screens
+﻿@file:OptIn(androidx.media3.common.util.UnstableApi::class)
+
+package com.netflix.app.ui.screens
 
 import android.content.Intent
 import android.widget.Toast
@@ -22,16 +24,22 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -46,8 +54,13 @@ import com.netflix.app.data.TitleType
 import com.netflix.app.ui.Nav
 import com.netflix.app.ui.components.*
 import com.netflix.app.ui.theme.FxColors
+import com.netflix.app.ui.theme.NetflixWidthScale
 import com.netflix.app.util.runCatchingCancellable
+import androidx.media3.exoplayer.offline.Download
 import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
+
+private data class QueuedEpisode(val episode: Episode, val seasonNumber: Int, val batch: Boolean = false)
 
 private enum class DetailTab(val label: String) {
     EPISODES("Episodes"),
@@ -56,6 +69,11 @@ private enum class DetailTab(val label: String) {
 
 @Composable
 fun DetailScreen(id: String, nav: Nav, autoDownload: Boolean = false) {
+    NetflixWidthScale { DetailScreenBody(id, nav, autoDownload) }
+}
+
+@Composable
+private fun DetailScreenBody(id: String, nav: Nav, autoDownload: Boolean = false) {
     var title by remember(id) { mutableStateOf(Repository.byId(id)) }
     var similar by remember(id) { mutableStateOf<List<Title>>(emptyList()) }
     var episodes by remember(id) { mutableStateOf<List<Episode>>(emptyList()) }
@@ -74,6 +92,12 @@ fun DetailScreen(id: String, nav: Nav, autoDownload: Boolean = false) {
     var rateOpen by remember { mutableStateOf(false) }
     var expanded by remember { mutableStateOf(false) }
     var showDetails by remember { mutableStateOf(false) }
+    // Real Netflix series behaviour: the top Download button reports the last
+    // episode whose download control was touched ("Downloading S2:E3", etc.).
+    var focusEpisodeId by remember { mutableStateOf<String?>(null) }
+    var episodeMenuId by remember { mutableStateOf<String?>(null) }
+    var episodeMenuAnchor by remember { mutableStateOf<Rect?>(null) }
+    val episodeAnchors = remember { mutableStateMapOf<String, Rect>() }
 
     BackHandler { nav.back() }
 
@@ -176,33 +200,186 @@ fun DetailScreen(id: String, nav: Nav, autoDownload: Boolean = false) {
         AppState.resumePlayId(t.id) ?: episodes.firstOrNull()?.id
     } else null
     val downloadEpisode = episodes.firstOrNull { it.id == resumeEpisode } ?: episodes.firstOrNull()
-    val mainEpisodeId = downloadEpisode?.id ?: resumeEpisode
+    val focusEpisode = if (t.type == TitleType.SERIES) {
+        episodes.firstOrNull { it.id == focusEpisodeId } ?: downloadEpisode
+    } else downloadEpisode
+    // A movie has no episode list: its play id is the title id, the same id the
+    // player and the download enqueue use. Without this the button could never
+    // see its own download state and stayed on "Download" through the whole run.
+    val mainEpisodeId = when {
+        t.type == TitleType.MOVIE -> t.id
+        else -> focusEpisode?.id ?: resumeEpisode
+    }
     val mainStatus = mainEpisodeId?.let { OfflineDownloads.statusForPlay(it, profileId) }
 
     // Download without entering the player: a hidden WebView resolves the stream
     // here on the details page, then the episode is queued with default tracks.
     var pendingDownloadId by remember { mutableStateOf<String?>(null) }
+    var pendingEpisode by remember { mutableStateOf<Episode?>(null) }
+    var pendingSeason by remember { mutableIntStateOf(0) }
+    var pendingSeasonBatch by remember { mutableStateOf(false) }
+    // Real "Download Season N": one tap queues every episode of the season, so
+    // the resolver walks a list of episodes instead of a single id.
+    var resolveQueue by remember { mutableStateOf<List<QueuedEpisode>>(emptyList()) }
+    var seasonBatch by remember { mutableStateOf(false) }
+    var downloadMenuOpen by remember { mutableStateOf(false) }
+    var downloadAnchor by remember { mutableStateOf<Rect?>(null) }
+    var seasonMenuOpen by remember { mutableStateOf(false) }
+    var seasonAnchor by remember { mutableStateOf<Rect?>(null) }
+    var rootWidthPx by remember { mutableIntStateOf(0) }
+    var rootHeightPx by remember { mutableIntStateOf(0) }
     var downloadBusy by remember { mutableStateOf(false) }
     var downloadResolved by remember { mutableStateOf(false) }
+
+    /** Moves the hidden resolver on to the next queued episode, or clears it. */
+    fun advanceResolve() {
+        val next = resolveQueue.firstOrNull()
+        if (next == null) {
+            pendingDownloadId = null
+            pendingEpisode = null
+            pendingSeasonBatch = false
+            downloadResolved = false
+            downloadBusy = false
+            seasonBatch = false
+        } else {
+            resolveQueue = resolveQueue.drop(1)
+            pendingEpisode = next.episode
+            pendingSeason = next.seasonNumber
+            pendingSeasonBatch = next.batch
+            pendingDownloadId = next.episode.id
+            downloadResolved = false
+            downloadBusy = true
+        }
+    }
 
     fun startDownload(episodeId: String? = null) {
         if (downloadBusy) return
         // Movies have no episode list: their play id is the title id, exactly what
         // the player passes to the site player.
-        val ep = episodeId ?: downloadEpisode?.id ?: resumeEpisode
+        if (episodeId != null) focusEpisodeId = episodeId
+        val ep = episodeId ?: focusEpisode?.id ?: downloadEpisode?.id ?: resumeEpisode
             ?: if (t.type == TitleType.MOVIE) t.id else null
         if (ep == null) {
             Toast.makeText(context, "No episode to download yet.", Toast.LENGTH_SHORT).show()
             return
         }
         val owner = AppState.profile.value?.id ?: Repository.profiles.firstOrNull()?.id.orEmpty()
-        if (OfflineDownloads.hasForPlay(ep, owner)) {
-            Toast.makeText(context, "Already downloaded", Toast.LENGTH_SHORT).show()
+        // A queued or running copy is not "already downloaded": route the tap to
+        // pause/resume instead of telling the operator it is finished.
+        var existing = ep?.let { OfflineDownloads.statusForPlay(it, owner) }
+        // A failed copy from an earlier attempt must be cleared before retrying;
+        // otherwise the enqueue would collide with the stale failed record.
+        if (existing?.failed == true) {
+            OfflineDownloads.delete(existing.id)
+            existing = null
+        }
+        if (existing != null) {
+            when {
+                existing.completed -> Toast.makeText(context, "Already downloaded", Toast.LENGTH_SHORT).show()
+                existing.paused -> OfflineDownloads.resume(existing.id)
+                else -> Toast.makeText(context, "Download in progress", Toast.LENGTH_SHORT).show()
+            }
             return
         }
+        pendingEpisode = if (t.type == TitleType.SERIES) episodes.firstOrNull { it.id == ep } else null
+        pendingSeason = displaySeason
+        pendingSeasonBatch = false
         downloadBusy = true
         downloadResolved = false
         pendingDownloadId = ep
+    }
+
+    /** Real "Download\nSeason N" tap: every episode of the shown season that is
+     *  not downloaded yet joins the resolver queue; the ExoPlayer queue then
+     *  downloads three at a time while the rest wait on the preparing spinner. */
+    fun startSeasonDownload() {
+        val current = episodes
+        if (current.isEmpty()) {
+            Toast.makeText(context, "Episodes are still loading.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val queuedIds = resolveQueue.map { it.episode.id }.toSet() + listOfNotNull(pendingDownloadId)
+        val targets = current.mapNotNull { e ->
+            if (e.id in queuedIds) return@mapNotNull null
+            val st = OfflineDownloads.statusForPlay(e.id, profileId)
+            when {
+                st == null -> QueuedEpisode(e, displaySeason, batch = true)
+                st.failed -> {
+                    OfflineDownloads.delete(st.id)
+                    QueuedEpisode(e, displaySeason, batch = true)
+                }
+                else -> null
+            }
+        }
+        if (targets.isEmpty()) return
+        resolveQueue = resolveQueue + targets
+        seasonBatch = true
+        if (pendingDownloadId == null) advanceResolve()
+    }
+
+    /** Cancels/deletes one episode's download (menu "Cancel Download" / "Delete Download"). */
+    fun cancelEpisodeDownload(episodeId: String) {
+        val st = OfflineDownloads.statusForPlay(episodeId, profileId)
+        if (st != null) OfflineDownloads.delete(st.id)
+        resolveQueue = resolveQueue.filterNot { it.episode.id == episodeId }
+        if (pendingDownloadId == episodeId) {
+            downloadResolved = false
+            advanceResolve()
+        }
+        OfflineDownloads.refresh()
+    }
+
+    /** Season menu "Cancel Downloads": stops the season's in-progress copies and
+     *  drops unresolved episodes; completed episodes stay on the device. */
+    fun cancelSeasonDownloads() {
+        val ids = episodes.map { it.id }.toSet()
+        if (ids.isEmpty()) return
+        resolveQueue = resolveQueue.filterNot { it.episode.id in ids }
+        if (pendingDownloadId?.let { it in ids } == true) {
+            downloadResolved = false
+            advanceResolve()
+        }
+        episodes.forEach { e ->
+            val st = OfflineDownloads.statusForPlay(e.id, profileId)
+            if (st != null && !st.completed) OfflineDownloads.delete(st.id)
+        }
+        OfflineDownloads.refresh()
+    }
+
+    /** Season menu "Delete Downloads": removes every copy for the season. */
+    fun deleteSeasonDownloads() {
+        val ids = episodes.map { it.id }.toSet()
+        if (ids.isEmpty()) return
+        resolveQueue = resolveQueue.filterNot { it.episode.id in ids }
+        if (pendingDownloadId?.let { it in ids } == true) {
+            downloadResolved = false
+            advanceResolve()
+        }
+        episodes.forEach { e ->
+            val st = OfflineDownloads.statusForPlay(e.id, profileId)
+            if (st != null) OfflineDownloads.delete(st.id)
+        }
+        OfflineDownloads.refresh()
+    }
+
+    /** Download button behaviour, matching the phone: idle starts the download,
+     *  an active / paused / preparing / completed copy opens the options popup,
+     *  and a failed one clears and retries. */
+    fun onDownloadTap() {
+        val st = mainStatus
+        when {
+            st == null && !downloadBusy -> startDownload()
+            st?.failed == true -> {
+                OfflineDownloads.delete(st.id)
+                Toast.makeText(context, "Retrying download…", Toast.LENGTH_SHORT).show()
+                startDownload()
+            }
+            else -> {
+                episodeMenuId = null
+                seasonMenuOpen = false
+                downloadMenuOpen = true
+            }
+        }
     }
 
     var autoDownloadDone by remember { mutableStateOf(false) }
@@ -214,15 +391,17 @@ fun DetailScreen(id: String, nav: Nav, autoDownload: Boolean = false) {
     }
 
     fun finishDownload(url: String, epId: String) {
-        val chosen = episodes.firstOrNull { it.id == epId }
+        val epForMeta = pendingEpisode
+            ?: episodes.firstOrNull { it.id == epId }
+            ?: focusEpisode
+            ?: downloadEpisode
+        val seasonNo = if (pendingSeason > 0) pendingSeason else displaySeason
         val meta = DownloadMeta(
             titleId = t.id,
             playId = epId,
             title = t.name,
-            episode = if (t.type == TitleType.SERIES && chosen != null) {
-                "S${displaySeason}:E${chosen.number} \"${chosen.title}\""
-            } else if (t.type == TitleType.SERIES && downloadEpisode != null) {
-                "S${displaySeason}:E${downloadEpisode.number} \"${downloadEpisode.title}\""
+            episode = if (t.type == TitleType.SERIES && epForMeta != null) {
+                "S${seasonNo}:E${epForMeta.number} \"${epForMeta.title}\""
             } else "",
             poster = t.poster,
             audio = "Default",
@@ -231,19 +410,86 @@ fun DetailScreen(id: String, nav: Nav, autoDownload: Boolean = false) {
             textLanguage = "",
             resolution = "720p",
             profileId = AppState.profile.value?.id ?: Repository.profiles.firstOrNull()?.id.orEmpty(),
+            episodeTitle = epForMeta?.title.orEmpty(),
+            episodeMeta = if (t.type == TitleType.SERIES && epForMeta != null) "${epForMeta.durationMin}m" else "",
+            backdrop = t.backdrop,
+            still = epForMeta?.still.orEmpty(),
+            seasonBatch = pendingSeasonBatch,
         )
         OfflineDownloads.enqueue(url, meta, "", "", 720) { result ->
-            downloadBusy = false
-            pendingDownloadId = null
-            result.onSuccess {
-                Toast.makeText(context, "Download started", Toast.LENGTH_SHORT).show()
-            }.onFailure {
-                Toast.makeText(context, "Download failed: ${it.message ?: "unknown error"}", Toast.LENGTH_LONG).show()
+            // One tap on "Download Season N" resolves many episodes silently.
+            if (!seasonBatch) {
+                result.onSuccess {
+                    Toast.makeText(context, "Download started", Toast.LENGTH_SHORT).show()
+                }.onFailure {
+                    Toast.makeText(context, "Download failed: ${it.message ?: "unknown error"}", Toast.LENGTH_LONG).show()
+                }
+            }
+            advanceResolve()
+        }
+    }
+
+    // Season action-row summary, mirroring the phone: idle -> double-line arrow
+    // "Download\nSeason N"; any active/queued -> ring+pie "Downloading\nSeason N";
+    // all paused -> dashed ring+pie "Paused\nSeason N"; every episode complete ->
+    // check mark "Season N\nDownloaded". The ring is the mean episode percent.
+    val seasonPendingIds = buildSet {
+        pendingDownloadId?.let { add(it) }
+        resolveQueue.forEach { add(it.episode.id) }
+    }
+    val seasonEpisodeIds = episodes.map { it.id }.toSet()
+    val seasonStatusList = episodes.map { it to OfflineDownloads.statusForPlay(it.id, profileId) }
+    val seasonActiveCount = seasonStatusList.count { (e, st) ->
+        e.id in seasonPendingIds ||
+            (st != null && !st.completed && !st.failed && !st.paused)
+    }
+    val seasonPausedCount = seasonStatusList.count { (_, st) -> st != null && !st.completed && st.paused }
+    val seasonAllCompleted = episodes.isNotEmpty() && seasonStatusList.all { it.second?.completed == true }
+    // Real phone: the season row switches to Downloading/Paused only while a
+    // season batch exists (born from tapping it); episodes downloaded one by one
+    // from their own row icons leave the idle arrow + "Download Season N".
+    val seasonBatchPresent = seasonStatusList.any { (_, st) ->
+        st != null && OfflineDownloads.downloads[st.id]?.let { d ->
+            DownloadMeta.from(d.request.data.toString(Charsets.UTF_8))?.seasonBatch == true
+        } == true
+    } || (resolveQueue.any { it.batch && it.episode.id in seasonEpisodeIds }) ||
+        (pendingDownloadId?.let { it in seasonEpisodeIds } == true && pendingSeasonBatch)
+    val seasonPercent = if (episodes.isEmpty()) 0 else {
+        val sum = seasonStatusList.sumOf { (_, st) ->
+            when {
+                st?.completed == true -> 100
+                st != null -> st.percent.coerceIn(0, 100)
+                else -> 0
+            }
+        }
+        (sum / episodes.size).coerceIn(0, 100)
+    }
+    val seasonDownloading = seasonBatchPresent && seasonActiveCount > 0
+    val seasonPaused = seasonBatchPresent && !seasonDownloading && seasonPausedCount > 0
+    val seasonCompleted = !seasonDownloading && !seasonPaused && seasonAllCompleted
+
+    fun onSeasonActionTap() {
+        when {
+            seasonDownloading || seasonPaused || seasonCompleted -> {
+                downloadMenuOpen = false
+                episodeMenuId = null
+                seasonMenuOpen = true
+            }
+            else -> {
+                downloadMenuOpen = false
+                episodeMenuId = null
+                startSeasonDownload()
             }
         }
     }
 
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
+    Box(
+        Modifier.fillMaxSize().background(Color.Black)
+            .onGloballyPositioned {
+                rootWidthPx = it.size.width
+                rootHeightPx = it.size.height
+            },
+    ) {
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 110.dp)) {
             item {
                 Box(
@@ -253,17 +499,18 @@ fun DetailScreen(id: String, nav: Nav, autoDownload: Boolean = false) {
                     Poster(t.backdrop, Modifier.fillMaxSize(), 0.dp)
                     Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.6f to Color.Transparent, 1f to Color.Black)))
                     Box(
-                        Modifier.align(Alignment.Center).size(52.dp).clip(CircleShape)
-                            .background(Color.Black.copy(alpha = 0.5f)).border(1.5.dp, Color.White, CircleShape),
+                        Modifier.align(Alignment.Center).size(58.dp).clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.22f)).border(2.dp, Color.White, CircleShape),
                         contentAlignment = Alignment.Center,
-                    ) { Icon(AppIcons.Play, null, tint = Color.White, modifier = Modifier.size(34.dp)) }
+                    ) { Icon(NfIcons.NfPlaySmall, null, tint = Color.White, modifier = Modifier.size(34.dp)) }
                     if (progress != null) {
                         Box(Modifier.align(Alignment.BottomStart).fillMaxWidth(progress).height(3.dp).background(FxColors.Red))
                     }
                 }
             }
             item {
-                Column(Modifier.padding(horizontal = 16.dp)) {
+                val resumeEpObj = episodes.firstOrNull { it.id == resumeEpisode } ?: downloadEpisode
+                Column(Modifier.padding(horizontal = 10.dp)) {
                     Text(t.name, color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 8.dp))
                     Spacer(Modifier.height(8.dp))
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -274,42 +521,63 @@ fun DetailScreen(id: String, nav: Nav, autoDownload: Boolean = false) {
                         Icon(AppIcons.Subtitles, "Subtitles", tint = FxColors.TextSecondary, modifier = Modifier.size(20.dp))
                     }
                     Spacer(Modifier.height(14.dp))
-                    WideButton(
-                        if (progress != null) "Resume" else "Play",
-                        AppIcons.Play,
-                        Color.White,
-                        Color.Black,
-                    ) { nav.play(t.id, resumeEpisode) }
+                    NetflixResumeButton(
+                        label = if (progress != null) "Resume" else "Play",
+                        onClick = { nav.play(t.id, resumeEpisode) },
+                    )
                     Spacer(Modifier.height(8.dp))
-                    Row(
-                        Modifier.fillMaxWidth().height(48.dp).clip(RoundedCornerShape(6.dp))
-                            .background(Color(0xFF2A2A2A))
-                            .clickable(enabled = !downloadBusy) { startDownload() },
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (mainStatus?.completed == true) {
-                            DownloadedBadge(24.dp)
-                        } else {
-                            Icon(AppIcons.Download, null, tint = Color.White, modifier = Modifier.size(24.dp))
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            when {
-                                mainStatus?.completed == true && t.type == TitleType.SERIES && downloadEpisode != null ->
-                                    "Downloaded S${displaySeason}:E${downloadEpisode.number}"
-                                mainStatus?.completed == true -> "Downloaded"
-                                downloadBusy -> "Preparing download\u2026"
-                                t.type != TitleType.SERIES -> "Download"
-                                downloadEpisode != null -> "Download S${displaySeason}:E${downloadEpisode.number}"
-                                else -> "Download"
-                            },
-                            color = Color.White,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold,
+                    val dl = mainStatus
+                    val dlCompleted = dl?.completed == true
+                    val dlPaused = dl?.paused == true
+                    val dlFailed = dl?.failed == true
+                    val dlPercent = dl?.percent ?: 0
+                    // Preparing (hidden WebView resolving, or queued at 0%) keeps
+                    // the idle label with the 8-dash spinner; once bytes land the
+                    // label flips to Downloading and the pie tracks percent.
+                    val dlQueued = dl != null && !dlCompleted && !dlPaused && !dlFailed && dl.queued
+                    val dlPreparing = downloadBusy || dlQueued
+                    val dlActive = dl != null && !dlCompleted && !dlPaused && !dlFailed &&
+                        !dlPreparing && dlPercent > 0
+                    val epSuffix = if (t.type == TitleType.SERIES && focusEpisode != null) {
+                        " S${displaySeason}:E${focusEpisode.number}"
+                    } else ""
+                    val baseDownloadLabel = "Download$epSuffix"
+                    val downloadLabel = when {
+                        dlCompleted -> "Downloaded$epSuffix"
+                        dlPaused -> "Paused$epSuffix"
+                        dlActive -> "Downloading$epSuffix"
+                        else -> baseDownloadLabel
+                    }
+                    NetflixDownloadButton(
+                        label = downloadLabel,
+                        completed = dlCompleted,
+                        paused = dlPaused,
+                        queued = dlPreparing,
+                        failed = dlFailed,
+                        onClick = { onDownloadTap() },
+                        modifier = Modifier.onGloballyPositioned { c ->
+                            val p = c.positionInRoot()
+                            downloadAnchor = Rect(p.x, p.y, p.x + c.size.width, p.y + c.size.height)
+                        },
+                        enabled = !downloadBusy,
+                        percent = dlPercent,
+                    )
+                    if (progress != null) {
+                        val durMin = if (t.type == TitleType.SERIES) resumeEpObj?.durationMin ?: 0 else t.durationMin
+                        val remaining = if (durMin > 0) {
+                            ((1f - progress) * durMin).roundToInt().coerceAtLeast(1)
+                        } else 0
+                        val epLine = if (t.type == TitleType.SERIES && resumeEpObj != null) {
+                            "S${displaySeason}:E${resumeEpObj.number} \"${resumeEpObj.title}\""
+                        } else null
+                        Spacer(Modifier.height(10.dp))
+                        NetflixResumeProgress(
+                            progress = progress,
+                            remainingMinutes = remaining,
+                            episodeLine = epLine,
                         )
                     }
-                    Spacer(Modifier.height(14.dp))
+                    Spacer(Modifier.height(6.dp))
                     Text(
                         t.synopsis,
                         color = Color.White,
@@ -338,19 +606,23 @@ fun DetailScreen(id: String, nav: Nav, autoDownload: Boolean = false) {
                     )
                     Spacer(Modifier.height(14.dp))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                        IconAction(if (inList) AppIcons.Check else AppIcons.Add, "My List") {
-                            AppState.toggleMyList(t.id)
+                        IconActionCustom("My List", onClick = { AppState.toggleMyList(t.id) }) {
+                            NetflixMyListIcon(inList = inList, box = 24.dp)
                         }
-                        IconAction(
-                            when (AppState.liked[t.id]) {
-                                1 -> AppIcons.ThumbUp
-                                2 -> Icons.Filled.Favorite
-                                -1 -> AppIcons.ThumbDown
-                                else -> AppIcons.ThumbUp
-                            },
-                            "Rate",
-                        ) { rateOpen = true }
-                        IconAction(AppIcons.Share, "Share") {
+                        IconActionCustom("Rate", onClick = { rateOpen = true }) {
+                            val likedValue = AppState.liked[t.id]
+                            val rateIcon = when (likedValue) {
+                                1 -> NfIcons.NfThumbUp
+                                2 -> NfIcons.NfDoubleThumb
+                                -1 -> NfIcons.NfThumbDown
+                                else -> NfIcons.NfThumbUp
+                            }
+                            Icon(
+                                rateIcon, null, tint = Color.White,
+                                modifier = Modifier.size(if (likedValue == 2) 28.dp else 24.dp),
+                            )
+                        }
+                        IconActionCustom("Share", onClick = {
                             runCatching {
                                 context.startActivity(
                                     Intent.createChooser(
@@ -362,15 +634,46 @@ fun DetailScreen(id: String, nav: Nav, autoDownload: Boolean = false) {
                                     ),
                                 )
                             }
+                        }) {
+                            Icon(NfIcons.NfActionShare, null, tint = Color.White, modifier = Modifier.size(24.dp))
                         }
-                        IconActionCustom(
-                            if (mainStatus?.completed == true) "Downloaded" else if (t.type == TitleType.SERIES) "Download Season $displaySeason" else "Download",
-                            onClick = { startDownload() },
-                        ) {
-                            if (mainStatus?.completed == true) {
-                                DownloadedBadge(24.dp)
-                            } else {
-                                Icon(AppIcons.Download, "Download", tint = Color.White, modifier = Modifier.size(26.dp))
+                        if (t.type == TitleType.SERIES) {
+                            // Real season action: one tap downloads the whole
+                            // season; label/icon track downloading, paused and
+                            // downloaded states measured from the phone.
+                            val seasonLabel = when {
+                                seasonCompleted -> "Season $displaySeason\nDownloaded"
+                                seasonDownloading -> "Downloading\nSeason $displaySeason"
+                                seasonPaused -> "Paused\nSeason $displaySeason"
+                                else -> "Download\nSeason $displaySeason"
+                            }
+                            IconActionCustom(
+                                label = seasonLabel,
+                                onClick = { onSeasonActionTap() },
+                                modifier = Modifier.onGloballyPositioned { c ->
+                                    val p = c.positionInRoot()
+                                    seasonAnchor = Rect(p.x, p.y, p.x + c.size.width, p.y + c.size.height)
+                                },
+                            ) {
+                                Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
+                                    when {
+                                        seasonCompleted -> NetflixDownloadedCheck(box = 28.dp)
+                                        seasonDownloading -> NetflixDownloadProgressPie(
+                                            percent = seasonPercent,
+                                            paused = false,
+                                            box = 28.dp,
+                                        )
+                                        seasonPaused -> NetflixDownloadProgressPie(
+                                            percent = seasonPercent,
+                                            paused = true,
+                                            box = 28.dp,
+                                        )
+                                        else -> Icon(
+                                            NfIcons.NfDownloadSeason, "Download Season $displaySeason",
+                                            tint = Color.White, modifier = Modifier.size(24.dp),
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -440,10 +743,30 @@ fun DetailScreen(id: String, nav: Nav, autoDownload: Boolean = false) {
                         item { Text("No episodes available.", color = FxColors.TextSecondary, fontSize = 13.sp, modifier = Modifier.padding(16.dp)) }
                     }
                     items(episodes, key = { it.id }) { e ->
-                        Column(Modifier.fillMaxWidth().clickable { nav.play(t.id, e.id) }.padding(horizontal = 12.dp, vertical = 10.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(Modifier.width(130.dp).aspectRatio(16f / 9f)) {
-                                    Poster(e.still, Modifier.fillMaxSize(), 3.dp)
+                        val rowStatus = OfflineDownloads.statusForPlay(e.id, profileId)
+                        val rowRaw = rowStatus?.let { OfflineDownloads.downloads[it.id] }
+                        val rowPaused = rowStatus?.paused == true
+                        val rowCompleted = rowStatus?.completed == true
+                        val rowFailed = rowStatus?.failed == true
+                        val rowPercent = rowStatus?.percent ?: 0
+                        val pendingThis = pendingDownloadId == e.id || resolveQueue.any { it.episode.id == e.id }
+                        // Real series rows: queued/preparing (or paused before any
+                        // byte) keeps the duration text with the dashed ring+square;
+                        // downloading swaps to blue "Downloading - N%"; paused swaps
+                        // to blue "Paused" + grey "Ready to Play".
+                        val rowWaiting = pendingThis || (rowStatus != null && !rowCompleted && !rowFailed &&
+                            (rowRaw?.state == Download.STATE_QUEUED || (rowPaused && rowPercent <= 0)))
+                        val rowDownloading = rowStatus != null && !rowCompleted && !rowFailed && !rowPaused && !rowWaiting
+                        Column(Modifier.fillMaxWidth().clickable { nav.play(t.id, e.id) }) {
+                            Row(
+                                Modifier.fillMaxWidth().height(80.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Spacer(Modifier.width(10.dp))
+                                Box(
+                                    Modifier.width(130.dp).height(80.dp).clip(RoundedCornerShape(2.dp)),
+                                ) {
+                                    Poster(e.still, Modifier.fillMaxSize(), 2.dp)
                                     Box(
                                         Modifier.align(Alignment.Center).size(32.dp).clip(CircleShape)
                                             .background(Color.Black.copy(alpha = 0.5f)).border(1.dp, Color.White, CircleShape),
@@ -454,55 +777,120 @@ fun DetailScreen(id: String, nav: Nav, autoDownload: Boolean = false) {
                                 Column(Modifier.weight(1f)) {
                                     Text(
                                         "${e.number}. ${e.title}",
-                                        color = Color.White,
-                                        fontSize = 15.sp,
-                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color(0xFFE6E6E6),
+                                        fontSize = 14.sp,
+                                        lineHeight = 21.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 3,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
-                                    val st = OfflineDownloads.statusForPlay(e.id, profileId)
                                     when {
-                                        st != null && st.paused -> {
-                                            Text("Paused", color = Color(0xFF2196F3), fontSize = 12.sp)
-                                        }
-                                        st != null && !st.completed -> {
-                                            Text(
-                                                if (st.queued) "Waiting" else "Downloading \u2013 ${st.percent}%",
-                                                color = Color(0xFF2196F3), fontSize = 12.sp,
-                                            )
-                                            if (st.percent >= 95) {
-                                                Text("Ready to Play", color = Color(0xFF2196F3), fontSize = 12.sp)
+                                        rowWaiting || rowCompleted || rowStatus == null -> {
+                                            if (e.durationMin > 0) {
+                                                Text(
+                                                    "${e.durationMin}m",
+                                                    color = Color(0xFF8C8C8C),
+                                                    fontSize = 12.5.sp,
+                                                    lineHeight = 16.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                )
                                             }
                                         }
-                                        e.durationMin > 0 -> Text("${e.durationMin}m", color = FxColors.TextSecondary, fontSize = 12.sp)
+                                        rowFailed -> Text(
+                                            "Download failed",
+                                            color = Color(0xFFD89D31),
+                                            fontSize = 9.5.sp,
+                                            lineHeight = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                        rowPaused -> {
+                                            Text(
+                                                "Paused",
+                                                color = FxColors.Blue,
+                                                fontSize = 9.5.sp,
+                                                lineHeight = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                            )
+                                            Text(
+                                                "Ready to Play",
+                                                color = FxColors.TextSecondary,
+                                                fontSize = 12.5.sp,
+                                                lineHeight = 16.sp,
+                                                fontWeight = FontWeight.Medium,
+                                            )
+                                        }
+                                        rowDownloading -> {
+                                            Text(
+                                                "Downloading - $rowPercent%",
+                                                color = FxColors.Blue,
+                                                fontSize = 9.5.sp,
+                                                lineHeight = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                            )
+                                            // Real phone flips on the grey second line as soon
+                                            // as enough of the episode is on disk (seen at 7%).
+                                            if (rowPercent >= 7) {
+                                                Text(
+                                                    "Ready to Play",
+                                                    color = FxColors.TextSecondary,
+                                                    fontSize = 12.5.sp,
+                                                    lineHeight = 16.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                )
+                                            }
+                                        }
                                     }
                                 }
-                                val rowStatus = OfflineDownloads.statusForPlay(e.id, profileId)
-                                when {
-                                    rowStatus?.completed == true -> DownloadedBadge(28.dp)
-                                    rowStatus != null && rowStatus.paused -> Box(
-                                        Modifier.size(40.dp).clickable { OfflineDownloads.resume(rowStatus.id) },
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        DownloadRing(rowStatus.percent, 28.dp)
-                                        Icon(AppIcons.Play, "Resume download", tint = Color.Black, modifier = Modifier.size(11.dp))
+                                Box(
+                                    Modifier.width(60.dp).height(80.dp)
+                                        .onGloballyPositioned { c ->
+                                            val p = c.positionInRoot()
+                                            episodeAnchors[e.id] = Rect(p.x, p.y, p.x + c.size.width, p.y + c.size.height)
+                                        }
+                                        .noRippleClick {
+                                            focusEpisodeId = e.id
+                                            val stNow = OfflineDownloads.statusForPlay(e.id, profileId)
+                                            val pendingNow = pendingDownloadId == e.id ||
+                                                resolveQueue.any { it.episode.id == e.id }
+                                            if (stNow == null && !pendingNow && !downloadBusy) {
+                                                episodeMenuId = null
+                                                seasonMenuOpen = false
+                                                startDownload(e.id)
+                                            } else {
+                                                downloadMenuOpen = false
+                                                seasonMenuOpen = false
+                                                episodeMenuAnchor = episodeAnchors[e.id]
+                                                episodeMenuId = e.id
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    when {
+                                        rowWaiting -> NetflixDownloadSpinner(box = 28.dp)
+                                        rowCompleted -> NetflixDownloadedCheck(box = 28.dp)
+                                        rowFailed -> NetflixDownloadErrorIcon(box = 28.dp)
+                                        rowStatus != null -> NetflixDownloadProgressPie(
+                                            percent = rowPercent,
+                                            paused = rowPaused,
+                                            box = 28.dp,
+                                        )
+                                        else -> Icon(
+                                            NfIcons.NfDownloadLine, "Download episode",
+                                            tint = Color.White, modifier = Modifier.size(28.dp),
+                                        )
                                     }
-                                    rowStatus != null && rowStatus.queued -> WaitingBadge(28.dp)
-                                    rowStatus != null -> Box(
-                                        Modifier.size(40.dp).clickable { OfflineDownloads.pause(rowStatus.id) },
-                                        contentAlignment = Alignment.Center,
-                                    ) { DownloadRing(rowStatus.percent, 28.dp) }
-                                    pendingDownloadId == e.id -> WaitingBadge(28.dp)
-                                    else -> Icon(
-                                        AppIcons.Download,
-                                        "Download episode",
-                                        tint = FxColors.TextSecondary,
-                                        modifier = Modifier.size(40.dp)
-                                            .clickable(enabled = pendingDownloadId == null) { startDownload(e.id) }
-                                            .padding(8.dp),
-                                    )
                                 }
+                                Spacer(Modifier.width(10.dp))
                             }
-                            Spacer(Modifier.height(8.dp))
-                            Text(e.synopsis, color = FxColors.TextSecondary, fontSize = 13.sp, lineHeight = 17.sp, maxLines = 3)
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                e.synopsis,
+                                color = FxColors.TextSecondary,
+                                fontSize = 14.sp,
+                                lineHeight = 17.sp,
+                                modifier = Modifier.padding(horizontal = 10.dp),
+                            )
+                            Spacer(Modifier.height(12.dp))
                         }
                     }
                 }
@@ -543,35 +931,266 @@ fun DetailScreen(id: String, nav: Nav, autoDownload: Boolean = false) {
         Row(Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(10.dp)) {
             CircleIcon(AppIcons.Cast, "Cast") {}
         }
-    }
 
-    pendingDownloadId?.let { epId ->
-        Box(Modifier.size(1.dp)) {
-            HiddenPlayer(
-                playId = epId,
-                onState = {},
-                onLoginRequired = {
-                    downloadBusy = false
-                    pendingDownloadId = null
-                    Toast.makeText(context, "Sign in to download.", Toast.LENGTH_SHORT).show()
-                },
-                onTimeout = {
-                    if (!downloadResolved) {
-                        downloadBusy = false
-                        pendingDownloadId = null
-                        Toast.makeText(context, "Couldn't prepare the download. Try again.", Toast.LENGTH_SHORT).show()
-                    }
-                },
-                onWebView = {},
-                background = true,
-                onStream = { url ->
-                    val isPlaylist = url.contains(".m3u8", true) || url.contains("master", true)
-                    if (!downloadResolved && isPlaylist) {
-                        downloadResolved = true
-                        finishDownload(url, epId)
-                    }
-                },
-            )
+        if (downloadMenuOpen) {
+            // Real phone popup: anchored flush under the Download button, left
+            // aligned, 196 dp wide, #303030, 48 dp rows, 14 sp mono labels
+            // (completed -> Delete Download / View My Downloads; paused ->
+            // Resume All; active -> Pause All). Tap outside to dismiss.
+            Box(Modifier.fillMaxSize().noRippleClick { downloadMenuOpen = false })
+            val anchor = downloadAnchor
+            if (anchor != null) {
+                val mainPaused = mainStatus?.paused == true
+                val mainCompleted = mainStatus?.completed == true
+                val menuItems: List<Pair<String, () -> Unit>> = when {
+                    mainCompleted -> listOf(
+                        "Delete Download" to {
+                            downloadMenuOpen = false
+                            mainStatus?.id?.let { OfflineDownloads.delete(it) }
+                            OfflineDownloads.refresh()
+                        },
+                        "View My Downloads" to {
+                            downloadMenuOpen = false
+                            nav.downloads()
+                        },
+                    )
+                    mainPaused -> listOf(
+                        "Resume All" to {
+                            downloadMenuOpen = false
+                            OfflineDownloads.resumeAll(profileId)
+                        },
+                        "Cancel Download" to {
+                            downloadMenuOpen = false
+                            mainEpisodeId?.let { cancelEpisodeDownload(it) }
+                        },
+                        "View My Downloads" to {
+                            downloadMenuOpen = false
+                            nav.downloads()
+                        },
+                    )
+                    else -> listOf(
+                        "Pause All" to {
+                            downloadMenuOpen = false
+                            OfflineDownloads.pauseAll(profileId)
+                        },
+                        "Cancel Download" to {
+                            downloadMenuOpen = false
+                            mainEpisodeId?.let { cancelEpisodeDownload(it) }
+                        },
+                        "View My Downloads" to {
+                            downloadMenuOpen = false
+                            nav.downloads()
+                        },
+                    )
+                }
+                val density = LocalDensity.current
+                val menuHeightPx = with(density) { (menuItems.size * 48).dp.roundToPx() }
+                val menuWidthPx = with(density) { 196.dp.roundToPx() }
+                val x = anchor.left.roundToInt().coerceAtMost((rootWidthPx - menuWidthPx).coerceAtLeast(0))
+                val below = anchor.bottom.roundToInt()
+                val y = if (rootHeightPx > 0 && below + menuHeightPx > rootHeightPx) {
+                    (anchor.top.roundToInt() - menuHeightPx).coerceAtLeast(0)
+                } else below
+                NetflixDownloadMenuList(
+                    items = menuItems,
+                    fontSize = 14.sp,
+                    modifier = Modifier.offset { IntOffset(x, y) },
+                )
+            }
+        }
+
+        // Real episode-row popup: 196 dp wide, right aligned to the screen edge,
+        // 48 dp rows, 16 sp mono labels, anchored to the episode's 80 dp media
+        // block — below it when it fits, otherwise flipped directly above it.
+        val epMenuEpisode = episodeMenuId?.let { menuId -> episodes.firstOrNull { it.id == menuId } }
+        if (epMenuEpisode != null) {
+            Box(Modifier.fillMaxSize().noRippleClick { episodeMenuId = null })
+            val anchor = episodeMenuAnchor
+            if (anchor != null) {
+                val st = OfflineDownloads.statusForPlay(epMenuEpisode.id, profileId)
+                val raw = st?.let { OfflineDownloads.downloads[it.id] }
+                val pendingThis = pendingDownloadId == epMenuEpisode.id
+                val waiting = pendingThis || (st != null && !st.completed && !st.failed &&
+                    (raw?.state == Download.STATE_QUEUED || (st.paused && st.percent <= 0)))
+                val paused = st?.paused == true
+                val completed = st?.completed == true
+                val failed = st?.failed == true
+                val menuItems: List<Pair<String, () -> Unit>> = when {
+                    completed || failed -> listOf(
+                        "Delete Download" to {
+                            episodeMenuId = null
+                            st?.id?.let { OfflineDownloads.delete(it) }
+                            OfflineDownloads.refresh()
+                        },
+                        "View My Downloads" to {
+                            episodeMenuId = null
+                            nav.downloads()
+                        },
+                    )
+                    paused && !waiting -> listOf(
+                        "Resume All" to {
+                            episodeMenuId = null
+                            OfflineDownloads.resumeAll(profileId)
+                        },
+                        "Cancel Download" to {
+                            episodeMenuId = null
+                            cancelEpisodeDownload(epMenuEpisode.id)
+                        },
+                        "View My Downloads" to {
+                            episodeMenuId = null
+                            nav.downloads()
+                        },
+                    )
+                    paused && waiting -> listOf(
+                        "Resume All" to {
+                            episodeMenuId = null
+                            OfflineDownloads.resumeAll(profileId)
+                        },
+                        "Cancel Download" to {
+                            episodeMenuId = null
+                            cancelEpisodeDownload(epMenuEpisode.id)
+                        },
+                        "View My Downloads" to {
+                            episodeMenuId = null
+                            nav.downloads()
+                        },
+                    )
+                    else -> listOf(
+                        "Pause All" to {
+                            episodeMenuId = null
+                            OfflineDownloads.pauseAll(profileId)
+                        },
+                        "Cancel Download" to {
+                            episodeMenuId = null
+                            cancelEpisodeDownload(epMenuEpisode.id)
+                        },
+                        "View My Downloads" to {
+                            episodeMenuId = null
+                            nav.downloads()
+                        },
+                    )
+                }
+                val density = LocalDensity.current
+                val menuHeightPx = with(density) { (menuItems.size * 48).dp.roundToPx() }
+                val menuWidthPx = with(density) { 196.dp.roundToPx() }
+                val x = (rootWidthPx - menuWidthPx).coerceAtLeast(0)
+                val below = anchor.bottom.roundToInt()
+                val y = if (rootHeightPx > 0 && below + menuHeightPx <= rootHeightPx) {
+                    below
+                } else {
+                    (anchor.top.roundToInt() - menuHeightPx).coerceAtLeast(0)
+                }
+                NetflixDownloadMenuList(
+                    items = menuItems,
+                    fontSize = 16.sp,
+                    modifier = Modifier.offset { IntOffset(x, y) },
+                )
+            }
+        }
+
+        // Real season-action popup: the same 196 dp, 16 sp right-aligned mono
+        // column as the episode rows, anchored to the Download Season cell.
+        // Downloading -> Pause All / Cancel Downloads / View My Downloads;
+        // paused -> Resume All / Cancel Downloads / View My Downloads;
+        // downloaded -> Delete Downloads / View My Downloads.
+        if (seasonMenuOpen) {
+            Box(Modifier.fillMaxSize().noRippleClick { seasonMenuOpen = false })
+            val anchor = seasonAnchor
+            if (anchor != null) {
+                val menuItems: List<Pair<String, () -> Unit>> = when {
+                    seasonCompleted -> listOf(
+                        "Delete Downloads" to {
+                            seasonMenuOpen = false
+                            deleteSeasonDownloads()
+                        },
+                        "View My Downloads" to {
+                            seasonMenuOpen = false
+                            nav.downloads()
+                        },
+                    )
+                    seasonPaused -> listOf(
+                        "Resume All" to {
+                            seasonMenuOpen = false
+                            OfflineDownloads.resumeAll(profileId)
+                        },
+                        "Cancel Downloads" to {
+                            seasonMenuOpen = false
+                            cancelSeasonDownloads()
+                        },
+                        "View My Downloads" to {
+                            seasonMenuOpen = false
+                            nav.downloads()
+                        },
+                    )
+                    else -> listOf(
+                        "Pause All" to {
+                            seasonMenuOpen = false
+                            OfflineDownloads.pauseAll(profileId)
+                        },
+                        "Cancel Downloads" to {
+                            seasonMenuOpen = false
+                            cancelSeasonDownloads()
+                        },
+                        "View My Downloads" to {
+                            seasonMenuOpen = false
+                            nav.downloads()
+                        },
+                    )
+                }
+                val density = LocalDensity.current
+                val menuHeightPx = with(density) { (menuItems.size * 48).dp.roundToPx() }
+                val menuWidthPx = with(density) { 196.dp.roundToPx() }
+                val x = (rootWidthPx - menuWidthPx).coerceAtLeast(0)
+                val below = anchor.bottom.roundToInt()
+                val y = if (rootHeightPx > 0 && below + menuHeightPx <= rootHeightPx) {
+                    below
+                } else {
+                    (anchor.top.roundToInt() - menuHeightPx).coerceAtLeast(0)
+                }
+                NetflixDownloadMenuList(
+                    items = menuItems,
+                    fontSize = 16.sp,
+                    modifier = Modifier.offset { IntOffset(x, y) },
+                )
+            }
+        }
+
+        pendingDownloadId?.let { epId ->
+            Box(Modifier.size(1.dp)) {
+                // Keyed per episode: the WebView mints one play token per page
+                // load, so each queued episode needs its own fresh instance.
+                key(epId) {
+                    HiddenPlayer(
+                        playId = epId,
+                        onState = {},
+                        onLoginRequired = {
+                            if (pendingDownloadId == epId) {
+                                if (!seasonBatch) {
+                                    Toast.makeText(context, "Sign in to download.", Toast.LENGTH_SHORT).show()
+                                }
+                                advanceResolve()
+                            }
+                        },
+                        onTimeout = {
+                            if (!downloadResolved && pendingDownloadId == epId) {
+                                if (!seasonBatch) {
+                                    Toast.makeText(context, "Couldn't prepare the download. Try again.", Toast.LENGTH_SHORT).show()
+                                }
+                                advanceResolve()
+                            }
+                        },
+                        onWebView = {},
+                        background = true,
+                        onStream = { url ->
+                            val isPlaylist = url.contains(".m3u8", true) || url.contains("master", true)
+                            if (!downloadResolved && isPlaylist && pendingDownloadId == epId) {
+                                downloadResolved = true
+                                finishDownload(url, epId)
+                            }
+                        },
+                    )
+                }
+            }
         }
     }
 
@@ -589,6 +1208,9 @@ fun DetailScreen(id: String, nav: Nav, autoDownload: Boolean = false) {
                                 if (season != s.number) {
                                     season = s.number
                                     episodes = emptyList()
+                                    focusEpisodeId = null
+                                    episodeMenuId = null
+                                    seasonMenuOpen = false
                                 }
                                 seasonPicker = false
                             },
@@ -690,24 +1312,59 @@ fun WaitingBadge(size: androidx.compose.ui.unit.Dp) {
 
 @Composable
 private fun RateDialog(t: Title, onDismiss: () -> Unit) {
+    // Real Netflix rating sheet: dimmed detail scrim, bottom pill with
+    // Not for me / I like this / Love this + round close button underneath.
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Box(
-            Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.85f)).clickable(onClick = onDismiss),
-            contentAlignment = Alignment.Center,
-        ) {
-            Row(
-                Modifier.clip(RoundedCornerShape(40.dp)).background(Color(0xFF2A2A2A)).padding(horizontal = 18.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(18.dp),
+        Box(Modifier.fillMaxSize()) {
+            Box(
+                Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.55f))
+                    .clickable(onClick = onDismiss),
+            )
+            Column(
+                Modifier.align(Alignment.BottomCenter).padding(bottom = 104.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                listOf(
-                    -1 to (AppIcons.ThumbDown to "Not for me"),
-                    1 to (AppIcons.ThumbUp to "I like this"),
-                    2 to (Icons.Filled.Favorite to "Love this!"),
-                ).forEach { (v, p) ->
-                    IconAction(p.first, p.second, if (AppState.liked[t.id] == v) FxColors.Red else Color.White) {
-                        AppState.rate(t.id, if (AppState.liked[t.id] == v) null else v)
-                        onDismiss()
+                Row(
+                    Modifier.clip(RoundedCornerShape(38.dp)).background(Color(0xFF2D2D2D))
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    data class RateOpt(val v: Int, val icon: ImageVector, val box: Dp, val label: String)
+                    listOf(
+                        RateOpt(-1, NfIcons.NfThumbDown, 24.dp, "Not for me"),
+                        RateOpt(1, NfIcons.NfThumbUp, 24.dp, "I like this"),
+                        RateOpt(2, NfIcons.NfDoubleThumb, 28.dp, "Love this"),
+                    ).forEach { opt ->
+                        Column(
+                            Modifier.clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    AppState.rate(t.id, if (AppState.liked[t.id] == opt.v) null else opt.v)
+                                    onDismiss()
+                                }
+                                .padding(horizontal = 13.dp, vertical = 6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Box(Modifier.height(34.dp), contentAlignment = Alignment.Center) {
+                                Icon(opt.icon, opt.label, tint = Color.White, modifier = Modifier.size(opt.box))
+                            }
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                opt.label,
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
                     }
+                }
+                Spacer(Modifier.height(10.dp))
+                Box(
+                    Modifier.size(40.dp).clip(CircleShape).background(Color(0xFF2D2D2D))
+                        .clickable(onClick = onDismiss),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(AppIcons.Close, "Cancel", tint = Color.White, modifier = Modifier.size(20.dp))
                 }
             }
         }

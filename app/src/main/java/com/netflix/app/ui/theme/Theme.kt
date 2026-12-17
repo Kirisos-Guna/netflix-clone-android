@@ -1,9 +1,12 @@
 package com.netflix.app.ui.theme
 
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.sp
 
 object FxColors {
     val Red = Color(0xFFE50914)
@@ -33,5 +36,17 @@ private val scheme = darkColorScheme(
 
 @Composable
 fun FlixoraTheme(content: @Composable () -> Unit) {
-    MaterialTheme(colorScheme = scheme, content = content)
+    // Bundled Netflix Sans (lifted from the real app): the system font and any
+    // OEM/custom phone font never touch the app's text metrics. Default M3
+    // bodyLarge tracking (0.5sp) is cleared; the real app uses zero tracking.
+    MaterialTheme(colorScheme = scheme, typography = AppTypography) {
+        CompositionLocalProvider(
+            LocalTextStyle provides LocalTextStyle.current.copy(
+                fontFamily = AppFont,
+                letterSpacing = 0.sp,
+            ),
+        ) {
+            content()
+        }
+    }
 }

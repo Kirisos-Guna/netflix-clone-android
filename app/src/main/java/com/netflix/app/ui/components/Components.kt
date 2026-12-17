@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -25,24 +26,31 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -55,7 +63,10 @@ import com.netflix.app.data.ContinueItem
 import com.netflix.app.data.Profile
 import com.netflix.app.data.Repository
 import com.netflix.app.data.Title
+import com.netflix.app.ui.theme.AppFont
 import com.netflix.app.ui.theme.FxColors
+import kotlin.math.cos
+import kotlin.math.sin
 
 fun Modifier.noRippleClick(onClick: () -> Unit): Modifier =
     clickable(interactionSource = null, indication = null, onClick = onClick)
@@ -107,41 +118,102 @@ fun NMark(modifier: Modifier = Modifier, height: Dp = 16.dp) {
     }
 }
 
-/** Classic smiley avatar, or show/movie artwork when the profile has one. */
+/** Classic smiley gradient pair per palette colour (stops measured off the phone tiles). */
+private fun smileyGradient(color: Color): Pair<Color, Color> = when (color.toArgb()) {
+    0xFF2B7BF5.toInt() -> Color(0xFF086FE6) to Color(0xFF4E9AEE)
+    0xFFE5B80B.toInt() -> Color(0xFFE6B208) to Color(0xFFF0CA52)
+    0xFFD32F2F.toInt() -> Color(0xFFC62828) to Color(0xFFE57373)
+    0xFF7E57C2.toInt() -> Color(0xFF6A45B5) to Color(0xFFA583E0)
+    0xFF2E7D32.toInt() -> Color(0xFF256B29) to Color(0xFF66BB6A)
+    0xFFEF6C00.toInt() -> Color(0xFFE56000) to Color(0xFFFFA040)
+    else -> lerp(color, Color.Black, 0.14f) to lerp(color, Color.White, 0.16f)
+}
+
+/**
+ * Real Netflix classic smiley: vertical colour gradient, two white eyes and the
+ * off-centre white smile traced from the phone's blue/yellow tiles (216 px tile:
+ * eyes at x 42.5 / 173, y 71.5 r 12.5; smile x 91..183, dip to y 131, 9 px stroke).
+ */
+@Composable
+fun ClassicSmileyArt(color: Color, modifier: Modifier = Modifier) {
+    val (top, bottom) = remember(color) { smileyGradient(color) }
+    Canvas(modifier) {
+        val s = size.minDimension
+        drawRect(Brush.verticalGradient(listOf(top, bottom), startY = 0f, endY = size.height))
+        drawCircle(Color.White, radius = 0.058f * s, center = Offset(0.197f * s, 0.331f * s))
+        drawCircle(Color.White, radius = 0.058f * s, center = Offset(0.801f * s, 0.331f * s))
+        val smile = Path().apply {
+            moveTo(0.421f * s, 0.560f * s)
+            quadraticBezierTo(0.634f * s, 0.652f * s, 0.847f * s, 0.560f * s)
+        }
+        drawPath(smile, Color.White, style = Stroke(width = 0.044f * s, cap = StrokeCap.Round))
+    }
+}
+
+/**
+ * Real Netflix "kids" profile tile: four gradient stripes (green→purple,
+ * amber→red, pink→magenta, lavender→blue) with the red "kids" wordmark inside a
+ * white bubble outline (152 × 72 px ink on the 216 px tile).
+ */
+@Composable
+fun KidsAvatarArt(tile: Dp, modifier: Modifier = Modifier) {
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val fs = (tile.value * 0.355f).sp
+    val outlineRadius = with(density) { tile.toPx() * 0.045f }
+    val layout = remember(tile, fs) {
+        measurer.measure(
+            "kids",
+            TextStyle(color = Color(0xFFE50914), fontSize = fs, fontWeight = FontWeight.ExtraBold, fontFamily = AppFont),
+        )
+    }
+    Canvas(modifier) {
+        val w = size.width
+        val h = size.height
+        fun band(x0: Float, x1: Float, top: Color, bottom: Color) {
+            drawRect(
+                brush = Brush.verticalGradient(listOf(top, bottom), startY = 0f, endY = h),
+                topLeft = Offset(x0 * w, 0f),
+                size = Size((x1 - x0) * w, h),
+            )
+        }
+        band(0f, 0.19f, Color(0xFF2B822C), Color(0xFF9537B9))
+        band(0.19f, 0.44f, Color(0xFFFDC045), Color(0xFFD6473C))
+        band(0.44f, 0.77f, Color(0xFFFE6AC6), Color(0xFFF033B0))
+        band(0.77f, 1f, Color(0xFFCCB9FE), Color(0xFF1F71EE))
+        val lw = layout.size.width.toFloat()
+        val lh = layout.size.height.toFloat()
+        val cx = (w - lw) / 2f
+        val cy = (h - lh) / 2f
+        // Thick white bubble outline built from a ring of offset draws, then red fill.
+        for (i in 0 until 16) {
+            val a = i * (Math.PI * 2.0 / 16.0)
+            drawText(
+                layout,
+                color = Color.White,
+                topLeft = Offset(cx + (cos(a) * outlineRadius).toFloat(), cy + (sin(a) * outlineRadius).toFloat()),
+            )
+        }
+        drawText(layout, color = Color(0xFFE50914), topLeft = Offset(cx, cy))
+    }
+}
+
+/** Real Netflix avatar art: rainbow "kids" tile, picked artwork, or the classic smiley. */
 @Composable
 fun ProfileAvatar(profile: Profile, size: Dp, modifier: Modifier = Modifier, corner: Dp = 6.dp) {
     Box(
-        modifier
-            .size(size)
-            .clip(RoundedCornerShape(corner))
-            .background(profile.color),
+        modifier.size(size).clip(RoundedCornerShape(corner)),
+        contentAlignment = Alignment.Center,
     ) {
-        if (profile.avatarUrl.isNotBlank()) {
-            AsyncImage(
+        when {
+            profile.isKids -> KidsAvatarArt(tile = size, modifier = Modifier.fillMaxSize())
+            profile.avatarUrl.isNotBlank() -> AsyncImage(
                 model = profile.avatarUrl,
                 contentDescription = profile.name,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )
-        } else {
-            Canvas(Modifier.fillMaxSize()) {
-                val w = this.size.width
-                val eye = w * 0.07f
-                val eyeY = w * (if (profile.face == 2) 0.36f else 0.38f)
-                if (profile.face == 1) {
-                    drawLine(Color.White, Offset(w * 0.28f, eyeY), Offset(w * 0.4f, eyeY), w * 0.05f, StrokeCap.Round)
-                    drawLine(Color.White, Offset(w * 0.6f, eyeY), Offset(w * 0.72f, eyeY), w * 0.05f, StrokeCap.Round)
-                } else {
-                    drawCircle(Color.White, eye, Offset(w * 0.33f, eyeY))
-                    drawCircle(Color.White, eye, Offset(w * 0.67f, eyeY))
-                }
-                val mouthTop = w * 0.48f
-                drawArc(
-                    Color.White, startAngle = 10f, sweepAngle = 160f, useCenter = profile.face == 3,
-                    topLeft = Offset(w * 0.24f, mouthTop), size = Size(w * 0.52f, w * 0.3f),
-                    style = if (profile.face == 3) androidx.compose.ui.graphics.drawscope.Fill else Stroke(w * 0.06f, cap = StrokeCap.Round),
-                )
-            }
+            else -> ClassicSmileyArt(color = profile.color, modifier = Modifier.fillMaxSize())
         }
     }
 }
@@ -200,6 +272,7 @@ fun Top10Card(t: Title, onClick: () -> Unit) {
                     letterSpacing = (-10).sp,
                     lineHeight = 140.sp,
                     drawStyle = Stroke(width = 5f),
+                    fontFamily = com.netflix.app.ui.theme.AppFont,
                 ),
                 color = Color(0xFF9A9A9A),
                 modifier = Modifier.padding(end = 10.dp),
@@ -211,29 +284,31 @@ fun Top10Card(t: Title, onClick: () -> Unit) {
 
 @Composable
 fun ContinueCard(item: ContinueItem, onPlay: () -> Unit, onInfo: () -> Unit, onMore: () -> Unit = onInfo) {
-    Column(Modifier.width(112.dp).clip(RoundedCornerShape(4.dp)).background(FxColors.Card)) {
+    // Phone reference measures the Continue Watching cards at 100.7 dp wide
+    // with a 6 dp rail gap (was 112 dp). Sizes inside scale down with it.
+    Column(Modifier.width(101.dp).clip(RoundedCornerShape(4.dp)).background(FxColors.Card)) {
         Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f).clickable(onClick = onPlay)) {
             Poster(item.title.poster, Modifier.fillMaxSize(), 0.dp)
             Box(
-                Modifier.align(Alignment.Center).size(42.dp).clip(CircleShape)
+                Modifier.align(Alignment.Center).size(38.dp).clip(CircleShape)
                     .background(Color.Black.copy(alpha = 0.55f)).border(1.5.dp, Color.White, CircleShape),
                 contentAlignment = Alignment.Center,
-            ) { Icon(AppIcons.Play, null, tint = Color.White, modifier = Modifier.size(28.dp)) }
+            ) { Icon(AppIcons.Play, null, tint = Color.White, modifier = Modifier.size(25.dp)) }
             Text(
-                item.label, color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold,
-                modifier = Modifier.align(Alignment.BottomStart).padding(6.dp),
+                item.label, color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.align(Alignment.BottomStart).padding(5.dp),
             )
         }
         Box(Modifier.fillMaxWidth().height(3.dp).background(Color(0xFF4D4D4D))) {
             Box(Modifier.fillMaxWidth(item.progress).fillMaxHeight().background(FxColors.Red))
         }
         Row(
-            Modifier.fillMaxWidth().height(34.dp).padding(horizontal = 6.dp),
+            Modifier.fillMaxWidth().height(30.dp).padding(horizontal = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Icon(AppIcons.Info, null, tint = Color.White, modifier = Modifier.size(26.dp).clickable(onClick = onInfo))
-            Icon(AppIcons.More, "More options", tint = Color.White, modifier = Modifier.size(26.dp).clickable(onClick = onMore))
+            Icon(AppIcons.Info, null, tint = Color.White, modifier = Modifier.size(24.dp).clickable(onClick = onInfo))
+            Icon(AppIcons.More, "More options", tint = Color.White, modifier = Modifier.size(24.dp).clickable(onClick = onMore))
         }
     }
 }
@@ -263,9 +338,10 @@ fun PlayCircleButton(size: Dp = 40.dp, onClick: () -> Unit) {
 @Composable
 fun SectionHeader(text: String, modifier: Modifier = Modifier) {
     Text(
-        text, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold,
-        modifier = modifier.padding(start = 12.dp, end = 12.dp, top = 18.dp, bottom = 8.dp),
-        maxLines = 1, overflow = TextOverflow.Ellipsis,
+        text, color = Color.White, fontSize = 18.65.sp, lineHeight = 27.sp,
+        fontWeight = FontWeight.Bold,
+        modifier = modifier.padding(start = 12.dp, end = 12.dp, top = 19.dp, bottom = 4.dp),
+        maxLines = 2, overflow = TextOverflow.Ellipsis,
     )
 }
 
@@ -287,10 +363,11 @@ fun IconAction(icon: ImageVector, label: String, tint: Color = Color.White, onCl
 fun IconActionCustom(
     label: String,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
     icon: @Composable () -> Unit,
 ) {
     Column(
-        Modifier.width(78.dp).noRippleClick(onClick).padding(vertical = 4.dp),
+        Modifier.then(modifier).width(78.dp).noRippleClick(onClick).padding(vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Box(Modifier.height(28.dp), contentAlignment = Alignment.Center) { icon() }
@@ -298,8 +375,9 @@ fun IconActionCustom(
         Text(
             label,
             color = FxColors.TextSecondary,
-            fontSize = 11.sp,
+            fontSize = 10.sp,
             lineHeight = 13.sp,
+            fontWeight = FontWeight.Medium,
             maxLines = 2,
             textAlign = TextAlign.Center,
         )

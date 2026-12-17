@@ -16,6 +16,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.activity.compose.BackHandler
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -65,8 +66,10 @@ object Routes {
     const val LOGIN = "login"
     const val PROFILES = "profiles"
     const val PROFILES_EDIT = "profiles?edit={edit}"
+    const val CHOOSE_APP = "chooseapp"
     const val MAIN = "main"
     const val MY = "my"
+    const val CLIPS = "clips"
     const val DETAIL = "detail/{id}?download={download}"
     const val PLAYER = "player/{id}?ep={ep}&download={download}"
     const val WEB = "web?url={url}"
@@ -75,6 +78,7 @@ object Routes {
     const val MY_LIST = "mylist"
     const val NEW_HOT = "newhot"
     const val PRIME = "prime"
+    const val HOTSTAR = "hotstar"
     const val DOWNLOADS = "downloads"
     const val OFFLINE = "offline/{id}"
     fun detail(id: String, download: Boolean = false) = "detail/$id?download=${if (download) 1 else 0}"
@@ -93,8 +97,10 @@ class Nav(val c: NavHostController) {
     fun search() = c.navigate(Routes.SEARCH) { launchSingleTop = true }
     fun browse(kind: String, genre: String = "all") = c.navigate(Routes.browse(kind, genre))
     fun myList() = c.navigate(Routes.MY_LIST)
+    fun clips() = c.navigate(Routes.CLIPS) { launchSingleTop = true }
     fun newHot() = c.navigate(Routes.NEW_HOT) { launchSingleTop = true }
     fun prime() = c.navigate(Routes.PRIME)
+    fun hotstar() = c.navigate(Routes.HOTSTAR)
     fun downloads() = c.navigate(Routes.DOWNLOADS)
     fun offline(id: String) = c.navigate(Routes.offline(id))
     fun home() = c.navigate(Routes.MAIN) {
@@ -188,10 +194,12 @@ fun AppNav() {
         Routes.BROWSE,
         Routes.MY_LIST,
         Routes.DOWNLOADS,
+        Routes.CLIPS,
     )
     val section = when (route) {
         Routes.SEARCH -> BottomSection.SEARCH
         Routes.MY, Routes.MY_LIST, Routes.DOWNLOADS -> BottomSection.MY
+        Routes.CLIPS -> BottomSection.CLIPS
         else -> BottomSection.HOME
     }
     Box(Modifier.fillMaxSize().background(Color.Black).imePadding()) {
@@ -226,7 +234,9 @@ fun AppNav() {
             }
             composable(Routes.PROFILES) {
                 ProfilesScreen {
-                    controller.navigate(Routes.MAIN) { popUpTo(Routes.PROFILES) { inclusive = true } }
+                    controller.navigate(Routes.CHOOSE_APP) {
+                        popUpTo(Routes.PROFILES) { inclusive = true }
+                    }
                 }
             }
             composable(
@@ -234,11 +244,44 @@ fun AppNav() {
                 arguments = listOf(navArgument("edit") { type = NavType.BoolType; defaultValue = false }),
             ) { entry ->
                 ProfilesScreen(startEditing = entry.arguments?.getBoolean("edit") == true) {
-                    controller.navigate(Routes.MAIN) { popUpTo(Routes.PROFILES) { inclusive = true } }
+                    controller.navigate(Routes.CHOOSE_APP) {
+                        popUpTo(Routes.PROFILES_EDIT) { inclusive = true }
+                    }
                 }
             }
-            composable(Routes.MAIN) { HomeScreen(nav) }
+            composable(
+                Routes.CHOOSE_APP,
+                enterTransition = { fadeIn(tween(240)) },
+                popExitTransition = { fadeOut(tween(180)) },
+            ) {
+                ChooseAppScreen(
+                    onNetflix = {
+                        controller.navigate(Routes.MAIN) {
+                            popUpTo(Routes.CHOOSE_APP) { inclusive = true }
+                        }
+                    },
+                    onPrime = { nav.prime() },
+                    onHotstar = { nav.hotstar() },
+                    onBack = {
+                        controller.navigate(Routes.PROFILES) {
+                            popUpTo(Routes.CHOOSE_APP) { inclusive = true }
+                        }
+                    },
+                )
+            }
+            composable(Routes.MAIN) {
+                // Back at the Netflix home root returns to the "Choose your app"
+                // hub instead of closing the app (same for Prime / JioHotstar,
+                // whose own exit handlers pop back to that hub).
+                BackHandler {
+                    controller.navigate(Routes.CHOOSE_APP) {
+                        popUpTo(Routes.MAIN) { inclusive = true }
+                    }
+                }
+                HomeScreen(nav)
+            }
             composable(Routes.MY) { MyScreen(nav) }
+            composable(Routes.CLIPS) { ClipsScreen(nav) }
             composable(
                 Routes.DETAIL,
                 arguments = listOf(navArgument("download") { type = NavType.StringType; defaultValue = "0" }),
@@ -277,6 +320,12 @@ fun AppNav() {
             composable(Routes.MY_LIST) { MyListScreen(nav) }
             composable(Routes.NEW_HOT) { NewHotScreen(nav) }
             composable(Routes.PRIME) { PrimeApp(onExit = { nav.back() }) }
+            composable(Routes.HOTSTAR) {
+                com.netflix.app.hotstar.ui.HotstarHome(
+                    onExit = { nav.back() },
+                    onPlayOffline = { id -> nav.offline(id) },
+                )
+            }
             composable(Routes.DOWNLOADS) { DownloadsScreen(nav) }
             composable(
                 Routes.OFFLINE,
@@ -354,6 +403,7 @@ fun AppNav() {
             NetflixBottomBar(
                 selected = section,
                 onHome = { nav.home() },
+                onClips = { nav.clips() },
                 onSearch = { nav.search() },
                 onMy = { nav.my() },
                 modifier = Modifier.align(Alignment.BottomCenter),

@@ -34,6 +34,63 @@ object PrimeRepo {
     private val detailed = HashSet<String>()
     private var loaded = false
 
+    /** Compact post.php metadata used to rank related titles. */
+    private data class RelatedMeta(
+        val title: String,
+        val type: String,
+        val genres: List<String>,
+        val suggest: List<String>,
+    )
+
+    private val meta = HashMap<String, RelatedMeta>()
+    private val relatedCache = HashMap<String, List<Title>>()
+
+    /** Genre names that mean the same thing across the site's tagging. */
+    private val genreAliases = mapOf(
+        "anime" to listOf("animation"),
+        "animation" to listOf("anime"),
+        "suspense" to listOf("thriller"),
+        "thriller" to listOf("suspense"),
+        "science fiction" to listOf("sci-fi", "sci fi"),
+        "military and war" to listOf("war"),
+        "kids" to listOf("family"),
+    )
+
+    /**
+     * Genre specificity: distinctive tags (Anime, Horror, Science Fiction) carry
+     * far more "relatedness" than broad ones (Drama, Comedy, International).
+     */
+    private val genreWeight = mapOf(
+        "anime" to 5.0,
+        "animation" to 4.0,
+        "horror" to 3.5,
+        "science fiction" to 3.5,
+        "sci-fi" to 3.5,
+        "fantasy" to 2.5,
+        "mystery" to 2.5,
+        "crime" to 2.5,
+        "suspense" to 2.0,
+        "thriller" to 2.0,
+        "documentary" to 2.0,
+        "kids" to 2.0,
+        "family" to 1.5,
+        "action" to 1.5,
+        "adventure" to 1.5,
+        "military and war" to 1.5,
+        "war" to 1.5,
+        "historical" to 1.5,
+        "sports" to 1.5,
+        "comedy" to 1.2,
+        "drama" to 1.0,
+        "romance" to 1.0,
+        "unscripted" to 0.5,
+        "young adult audience" to 0.5,
+        "international" to 0.3,
+        "adult interest" to 0.3,
+    )
+
+    private fun genreWeightOf(g: String): Double = genreWeight[g] ?: 1.0
+
     suspend fun load(force: Boolean = false) {
         if (loading || (loaded && !force)) return
         loading = true
@@ -143,18 +200,162 @@ object PrimeRepo {
         }
     }
 
-    fun related(t: Title): List<Title> {
-        val seen = HashSet<String>()
-        val out = ArrayList<Title>()
-        for (rail in rails) {
-            for (item in rail.items) {
-                if (item.id == t.id || !seen.add(item.id)) continue
-                out += item
-                if (out.size >= 12) return out
-            }
+    /**
+     * Related titles for [t], built by similarity — never the unrelated random
+     * `suggest[]` ids the site returns:
+     *   1. candidate ids from the search API: each of the title's genres (and
+     *      genre aliases, e.g. Anime ⇄ Animation, Suspense ⇄ Thriller) plus the
+     *      title itself (sequels / same franchise),
+     *   2. each candidate's post.php metadata is checked: only titles sharing a
+     *      genre, a director/cast member or the franchise name are kept,
+     *   3. ranked by shared-genre count, franchise, same kind and release year.
+     */
+    suspend fun related(t: Title): List<Title> = withContext(Dispatchers.IO) {
+        relatedCache[t.id]?.let { return@withContext it }
+        if (t.id !in detailed) details(t.id)
+        val tm = meta[t.id]
+        val targetTitleRaw = (tm?.title?.takeIf { it.isNotBlank() } ?: t.name).trim()
+        val targetNorm = normalizeName(targetTitleRaw)
+        val targetGenresRaw = tm?.genres?.takeIf { it.isNotEmpty() } ?: t.genres
+        val targetGenres = targetGenresRaw.map { it.lowercase() }
+        val expanded = HashSet<String>(targetGenres)
+        targetGenres.forEach { g -> genreAliases[g]?.let { expanded.addAll(it) } }
+
+        // Query plan: genre/alias searches first, then the title search.
+        val genreQueries = LinkedHashSet<String>()
+        for (g in targetGenresRaw.take(4)) {
+            if (g.isNotBlank()) genreQueries += g
+            genreAliases[g.lowercase()]?.forEach { genreQueries += it }
         }
-        return out
+        val titleQuery = targetTitleRaw.takeIf { it.length >= 3 }?.let { listOf(it) }.orEmpty()
+        val queries = genreQueries.toList() + titleQuery
+        val searched: Map<String, List<String>> = coroutineScope {
+            queries.map { q ->
+                async(Dispatchers.IO) {
+                    q to runCatching { PrimeSite.search(q).map { it.id } }.getOrDefault(emptyList())
+                }
+            }.awaitAll().toMap()
+        }
+        val candidateIds = LinkedHashSet<String>()
+        genreQueries.forEach { q -> searched[q].orEmpty().forEach { if (it != t.id) candidateIds += it } }
+        titleQuery.forEach { q -> searched[q].orEmpty().forEach { if (it != t.id) candidateIds += it } }
+        // The site's suggest list is random per request; use it only as a last
+        // candidate source — the similarity filter below rejects anything off.
+        tm?.suggest.orEmpty().forEach { if (it.isNotBlank() && it != t.id) candidateIds += it }
+
+        val ids = candidateIds.take(72)
+        val posts = coroutineScope {
+            val gate = Semaphore(16)
+            ids.map { id ->
+                async(Dispatchers.IO) {
+                    gate.withPermit { id to runCatching { PrimeSite.post(id) }.getOrNull() }
+                }
+            }.awaitAll()
+        }
+
+        val seenTitles = HashSet<String>()
+        val scored = ArrayList<Pair<Double, Title>>()
+        val targetCast = t.cast.map { normalizeName(it) }.filter { it.isNotBlank() }.toSet()
+        val targetDirector = normalizeName(t.director)
+        val targetIsAnimated = expanded.any { it == "anime" || it == "animation" }
+        val identityGenres = targetGenres.filter { it == "anime" || it == "animation" }
+        for ((id, p) in posts) {
+            val post = p ?: continue
+            val pTitle = post.optString("title").trim()
+            val pNorm = normalizeName(pTitle)
+            if (pNorm.isBlank() || pNorm == targetNorm || !seenTitles.add(pNorm)) continue
+            val pGenresRaw = post.optString("genre").split(',')
+                .map { it.trim() }.filter { it.isNotBlank() }
+            val pGenres = pGenresRaw.map { it.lowercase() }
+            val pGenreSet = pGenres.toSet()
+            val shared = expanded.filter { it in pGenreSet }
+            val sharedWeight = shared.sumOf { genreWeightOf(it) }
+            val candidateAnimated = pGenreSet.any { it == "anime" || it == "animation" }
+            val kind = if (post.optString("type") == "m") Kind.Movie else Kind.Series
+            val sameKind = kind == t.kind
+            val franchise = targetNorm.length >= 5 && pNorm.startsWith(targetNorm)
+            val keyword = targetIsAnimated && !pGenreSet.contains("documentary") &&
+                identityGenres.any { g -> Regex("\\b" + Regex.escape(g) + "\\b").containsMatchIn(pNorm) }
+            val pCast = post.optString("cast").split(',')
+                .map { normalizeName(it) }.filter { it.isNotBlank() }.toSet()
+            val samePeople = (targetDirector.isNotBlank() && normalizeName(post.optString("director")) == targetDirector) ||
+                (targetCast.isNotEmpty() && pCast.any { it in targetCast })
+
+            // Must have a real link to the title.
+            if (shared.isEmpty() && !franchise && !keyword && !samePeople) continue
+            // Never cross into (or out of) anime/animation on genre alone.
+            if (candidateAnimated && !targetIsAnimated && !franchise && !samePeople) continue
+            if (targetIsAnimated && !candidateAnimated && shared.isEmpty() && !franchise && !keyword && !samePeople) continue
+            // Broad single-tag hits (Drama only, etc.) are not related enough.
+            if (sameKind && !franchise && !keyword && !samePeople && sharedWeight < 2.5) continue
+            if (!sameKind && !franchise && !samePeople && sharedWeight < 5.0) continue
+
+            val score = sharedWeight * 10.0 +
+                (if (sameKind) 10.0 else 0.0) +
+                (if (franchise) 8.0 else 0.0) +
+                (if (keyword) 4.0 else 0.0) +
+                (if (samePeople) 5.0 else 0.0)
+            if (id !in detailed) {
+                cache[id] = lightTitle(id, post, kind, pGenresRaw, pTitle)
+            }
+            meta[id] = RelatedMeta(pTitle, post.optString("type"), pGenresRaw, emptyList())
+            scored += score to cache[id]!!
+        }
+        val ordered = scored
+            .sortedWith(
+                compareByDescending<Pair<Double, Title>> { it.first }
+                    .thenBy { kotlin.math.abs(it.second.year - t.year) },
+            )
+            .map { it.second }
+            .distinctBy { it.id }
+            .take(18)
+        val result = ordered.ifEmpty { fallbackRelated(t) }
+        if (result.isNotEmpty()) relatedCache[t.id] = result
+        result
     }
+
+    /** Last resort when nothing scores: same-genre titles from the loaded rails. */
+    private fun fallbackRelated(t: Title): List<Title> {
+        val seen = HashSet<String>().apply { add(t.id) }
+        val picks = ArrayList<Title>()
+        val genres = t.genres.map { it.lowercase() }.toSet()
+        val items = rails.flatMap { it.items }
+        if (genres.isNotEmpty()) {
+            items.filter { item -> item.genres.any { it.lowercase() in genres } }
+                .forEach { if (seen.add(it.id)) picks += it }
+        }
+        if (picks.size < 18) items.forEach { if (it.id !in seen && seen.add(it.id)) picks += it }
+        return picks.take(18)
+    }
+
+    private fun lightTitle(id: String, post: JSONObject, kind: Kind, genres: List<String>, title: String): Title {
+        val hash = id.hashCode().and(0x7fffffff)
+        val rating = Regex("([0-9]+(?:\\.[0-9]+)?)").find(post.optString("match"))
+            ?.groupValues?.getOrNull(1)?.toDoubleOrNull() ?: 0.0
+        return Title(
+            id = id,
+            name = title.ifBlank { "Untitled" },
+            kind = kind,
+            year = post.optString("year").filter { it.isDigit() }.toIntOrNull() ?: 0,
+            maturity = post.optString("ua"),
+            minutes = parseDuration(post.optString("runtime")),
+            rating = rating,
+            genres = genres.ifEmpty { listOf("Drama") },
+            synopsis = post.optString("desc"),
+            c1 = 0xFF0B2A33 or (hash % 0x00FFFFFF).toLong(),
+            c2 = 0xFF1399FF.toLong(),
+            motif = hash % 8,
+            original = false,
+            videoUrl = id,
+            cast = post.optString("cast").split(',').map { it.trim() }.filter { it.isNotBlank() },
+            director = post.optString("director"),
+            poster = PrimeSite.portrait(id),
+            backdrop = PrimeSite.backdrop(id),
+        )
+    }
+
+    private fun normalizeName(s: String): String =
+        s.lowercase().replace(Regex("[^a-z0-9 ]+"), " ").replace(Regex("\\s+"), " ").trim()
 
     /** Episode id for a series episode, otherwise the title id the site plays. */
     fun playId(title: Title, season: Int, episode: Int): String {
@@ -192,15 +393,22 @@ object PrimeRepo {
 
     private suspend fun toTitle(id: String, post: JSONObject): Title {
         val kind = if (post.optString("type") == "m") Kind.Movie else Kind.Series
-        val genres = post.optString("genre")
+        val rawGenres = post.optString("genre")
             .split(',').map { it.trim() }.filter { it.isNotBlank() }
-            .ifEmpty { listOf("Drama") }
+        val genres = rawGenres.ifEmpty { listOf("Drama") }
         val cast = post.optString("cast")
             .split(',').map { it.trim() }.filter { it.isNotBlank() }
         val rating = Regex("([0-9]+(?:\\.[0-9]+)?)").find(post.optString("match"))
             ?.groupValues?.getOrNull(1)?.toDoubleOrNull() ?: 0.0
         val minutes = parseDuration(post.optString("runtime"))
         val hash = id.hashCode().and(0x7fffffff)
+
+        val suggest = post.optJSONArray("suggest")?.let { arr ->
+            (0 until arr.length()).mapNotNull { i ->
+                arr.optJSONObject(i)?.optString("id")?.takeIf { it.isNotBlank() }
+            }
+        }.orEmpty()
+        meta[id] = RelatedMeta(post.optString("title"), post.optString("type"), rawGenres, suggest)
 
         val seasons = if (kind == Kind.Series) seasonList(id, post) else emptyList()
 

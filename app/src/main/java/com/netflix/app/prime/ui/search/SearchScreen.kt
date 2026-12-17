@@ -100,7 +100,7 @@ fun SearchScreen(onOpen: (String) -> Unit) {
                     if (q.isEmpty()) Text("Search by actor, title..", color = SB.TextDim, fontSize = 18.sp)
                     BasicTextField(
                         q, { q = it }, singleLine = true,
-                        textStyle = TextStyle(color = Color.White, fontSize = 18.sp), cursorBrush = SolidColor(SB.Accent),
+                        textStyle = TextStyle(color = Color.White, fontSize = 18.sp, fontFamily = com.netflix.app.ui.theme.AppFont), cursorBrush = SolidColor(SB.Accent),
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }

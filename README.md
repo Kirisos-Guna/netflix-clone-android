@@ -1,48 +1,85 @@
 # Netflix Clone for Android
 
-A Netflix-style Android client built with Kotlin and Jetpack Compose. The UI is a
-hand-built recreation of the current Netflix phone layout: floating pill navigation,
-chips, Top 10 rails, the details page with episodes and downloads, the profile sheet,
-and the search page with voice input.
+One Android app, three streaming front ends. After the profile gate a **Choose your app** hub
+opens the Netflix, Prime Video or JioHotstar experience — each rebuilt in Kotlin + Jetpack
+Compose to match the phone apps: measured layouts, bundled Netflix Sans, the native per-letter
+splash animation, the real profile gate, the full-screen player with the Episodes panel, and
+offline downloads.
 
-The catalogue and streams come from the NetMirror mobile site through its public
-JSON endpoints. Playback runs in a WebView bridge with a native Compose control
-layer on top.
+Catalogue data and streams come from the same third-party sites the user signs in to. Nothing
+is bundled with the APK.
 
-> Not affiliated with Netflix, Inc. This is a personal UI study. No content is
-> bundled; everything is fetched from the third-party service the user signs in to.
+> Not affiliated with Netflix, Inc., Prime Video or JioHotstar. This is a personal UI study.
+> No content is bundled; everything is fetched from the third-party services the user signs in to.
 
 ## Screenshots
 
-| Home | Search | Details |
+| Choose your app | Who's watching | Home |
 | --- | --- | --- |
-| ![Home](docs/screenshots/home.png) | ![Search](docs/screenshots/search.png) | ![Details](docs/screenshots/detail.png) |
+| ![Choose app](docs/screenshots/choose_app.png) | ![Profiles](docs/screenshots/profiles.png) | ![Home](docs/screenshots/home.png) |
 
-| My Netflix | Profile sheet | Who's watching |
+| Search | Details | My Netflix |
 | --- | --- | --- |
-| ![My Netflix](docs/screenshots/my.png) | ![Profile](docs/screenshots/profile_sheet.png) | ![Profiles](docs/screenshots/profiles.png) |
+| ![Search](docs/screenshots/search.png) | ![Details](docs/screenshots/detail.png) | ![My Netflix](docs/screenshots/my.png) |
 
 ## Features
 
-- Home with Shows / Movies / Holidays / New & Hot / Categories chips, hero card,
-  Top 10 rail, Continue Watching and genre rails built from the live catalogue.
-- Categories side panel with the full genre list, plus a derived Anime rail.
-- Search page matching the Netflix layout: pill field, voice search, recommended
-  list with circular play controls, and a results grid while typing.
-- Details page: resume, download row, synopsis, cast, My List / Rate / Share /
-  Download actions, season picker and episode list.
-- One-tap offline downloads with default tracks (720p, current audio, subtitles
-  off), per-episode progress ring, tap to pause/resume, duplicate protection.
-- Profiles: create, edit, avatars from show artwork, kids flag, PIN lock,
-  per-profile list, ratings, progress and downloads.
-- Floating pill navigation with Home / Search / My Netflix.
-- Netflix-style splash: measured timing, monotone cubic wordmark reveal, red ring.
-- In-app update check against this repository's releases.
+### Splash and profiles
+
+- Launch ident rebuilt frame-for-frame from the official app: N appears first, E / T / F / L / I
+  are written in stroke order with junction shading, X is drawn last, the whole mark slides
+  left 310 px into place, holds, then cuts to black — driven on one frame-clock canvas, no
+  bitmaps or video.
+- Profile gate matching the phone: hero backdrop with title, avatar row, Add / Edit tiles,
+  Edit mode with pencil overlays and Done.
+- Profile editor with avatar colour / art picker and kids avatar; the Netflix pencil icon
+  redrawn from the real 66 px vector.
+- Profile selection leads to **Choose your app**: Netflix card, Prime Video and JioHotstar tiles.
+  Back at the root of any front end returns to the hub.
+
+### Netflix
+
+- Home built from the site's own rows: chips (Holidays / Shows / Movies / Games …), hero card
+  with Play and My List, Continue Watching, Top 10, genre rails; floating pill navigation with
+  Home, Clips, Search and My Netflix.
+- Clips tab, My Netflix with Downloads shelf, Continue Watching, Liked, My List.
+- Search page with pill field, voice input, Recommended Shows & Movies list and a live results
+  grid.
+- Details page: Resume / Play, Download row, season picker, episode list, progress bar,
+  synopsis and cast, My List / Rate / Share / Download actions.
+- Full-screen player with native Compose controls matched to the phone: seek bar with thumb,
+  Clip / Speed / Audio & Subtitles / Episodes / Next Ep. row, brightness and lock, casts and
+  audio/subtitle sheets, the real **Episodes** panel — horizontal episode cards with
+  thumbnails, play rings and progress bars, per-episode download button, duration and synopsis,
+  a season picker overlay, and instant episode switching. Captions render white with a soft
+  shadow; playback follows the site's host rotation.
+- Offline downloads: one-tap movie / episode downloads, quality selection, in-app progress,
+  pause / resume, edit mode and an offline player; Lottie micro-animations for ratings,
+  My List, play / pause and the downloads intro.
+- Per-profile My List, ratings, progress and downloads.
+
+### Prime Video
+
+- Prime front end with home rows, search, details, per-profile watchlist, continue watching
+  and resume, quality settings, tracks panel, season picker and downloads.
+
+### JioHotstar
+
+- Hotstar front end with home rows, search, details, player with controls and tracks,
+  continue watching and offline downloads.
+
+### App
+
+- Bundled typeface: Netflix Sans (regular / medium / bold / black) for titles and labels,
+  bundled mono face for the nav labels — phone font settings cannot change glyph metrics.
+- In-app update check against this repository's GitHub releases: shows release notes and
+  downloads / installs the new APK.
+- Version 1.2.4 (versionCode 9).
 
 ## Requirements
 
 - Android 8.0 (API 26) or newer
-- A NetMirror account, signed in inside the app
+- Accounts on the third-party sites the app signs in to
 
 ## Install
 
@@ -63,19 +100,24 @@ from an unknown source the first time.
 ## Updates
 
 On launch the app asks the GitHub releases API for the latest tag. If it is newer
-than the installed `versionName`, an "Update available" dialog offers the new APK.
-The check is best-effort: no network, no dialog.
+than the installed `versionName`, an "Update available" dialog shows the release notes
+and can download and install the new APK. The check is best-effort: no network, no dialog.
 
 ## Project layout
 
 ```
 app/src/main/java/com/netflix/app
-  data/        repository, NetMirror API, downloads, profiles, updater
-  ui/          navigation, screens, components, theme
+  data/        repository, site API, downloads, profiles, updater
+  prime/       Prime Video front end: data, screens, components, theme
+  hotstar/     JioHotstar front end: site, repo, home, player, downloads
+  ui/          navigation, screens, components, theme, font
   util/        coroutine helpers
-docs/screenshots  README images
+app/src/main/res/font   bundled Netflix Sans + mono faces
+app/src/main/res/raw    Lottie animation JSON
+docs/screenshots        README images
 ```
 
 ## License
 
-MIT for the code in this repository. Netflix name and marks belong to Netflix, Inc.
+MIT for the code in this repository. Netflix, Prime Video, JioHotstar names and marks
+belong to their respective owners.

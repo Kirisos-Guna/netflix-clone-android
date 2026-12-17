@@ -15,6 +15,17 @@ data class DownloadMeta(
     val textLanguage: String = "",
     val resolution: String = "",
     val profileId: String = "",
+    /** Episode name for series downloads (empty for movies). */
+    val episodeTitle: String = "",
+    /** Extra line for downloads rows, e.g. "15 Dec 2026 · 21m" or a movie's runtime. */
+    val episodeMeta: String = "",
+    /** Wide box art for the downloads list (falls back to poster when empty). */
+    val backdrop: String = "",
+    /** Episode still for the series downloads page (falls back to backdrop). */
+    val still: String = "",
+    /** True when this copy came from the "Download Season N" action (real Netflix
+     *  drives the season row's Downloading/Paused/Downloaded state off that batch). */
+    val seasonBatch: Boolean = false,
 ) {
     fun toJson(): String = JSONObject().apply {
         put("titleId", titleId)
@@ -28,6 +39,11 @@ data class DownloadMeta(
         put("textLanguage", textLanguage)
         put("resolution", resolution)
         put("profileId", profileId)
+        put("episodeTitle", episodeTitle)
+        put("episodeMeta", episodeMeta)
+        put("backdrop", backdrop)
+        put("still", still)
+        put("seasonBatch", seasonBatch)
     }.toString()
 
     companion object {
@@ -47,6 +63,11 @@ data class DownloadMeta(
                     textLanguage = o.optString("textLanguage"),
                     resolution = o.optString("resolution"),
                     profileId = o.optString("profileId"),
+                    episodeTitle = o.optString("episodeTitle"),
+                    episodeMeta = o.optString("episodeMeta"),
+                    backdrop = o.optString("backdrop"),
+                    still = o.optString("still"),
+                    seasonBatch = o.optBoolean("seasonBatch", false),
                 )
             }.getOrNull()
         }

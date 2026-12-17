@@ -45,11 +45,11 @@ import com.netflix.app.data.NetMirrorSession
 import com.netflix.app.data.OfflineDownloads
 import com.netflix.app.data.Profile
 import com.netflix.app.data.Repository
-import com.netflix.app.prime.ui.components.BrandMark
-import com.netflix.app.prime.ui.components.PrimeBlue
 import com.netflix.app.ui.Nav
 import com.netflix.app.ui.components.*
+import com.netflix.app.ui.components.NfIcons
 import com.netflix.app.ui.theme.FxColors
+import com.netflix.app.ui.theme.NetflixWidthScale
 import kotlinx.coroutines.delay
 
 @Composable
@@ -75,6 +75,7 @@ fun MyScreen(nav: Nav) {
     val liked = AppState.liked.filterValues { it > 0 }.keys.mapNotNull { Repository.byId(it) }.distinctBy { it.id }
     val myList = AppState.myList.mapNotNull { Repository.byId(it) }.distinctBy { it.id }
 
+    NetflixWidthScale {
     LazyColumn(
         Modifier.fillMaxSize().background(Color.Black).statusBarsPadding(),
         contentPadding = PaddingValues(bottom = 110.dp),
@@ -93,11 +94,11 @@ fun MyScreen(nav: Nav) {
                     Text(p.name, color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                     Icon(AppIcons.ChevronDown, "Profile menu", tint = Color.White, modifier = Modifier.size(22.dp))
                 }
-                Icon(AppIcons.Cast, "Cast", tint = Color.White, modifier = Modifier.size(24.dp))
+                Icon(AppIcons.NfCast, "Cast", tint = Color.White, modifier = Modifier.size(24.dp))
                 Spacer(Modifier.width(20.dp))
-                Icon(AppIcons.Download, "Downloads", tint = Color.White, modifier = Modifier.size(25.dp).clickable { nav.downloads() })
+                Icon(AppIcons.NfDownload, "Downloads", tint = Color.White, modifier = Modifier.size(24.dp).clickable { nav.downloads() })
                 Spacer(Modifier.width(20.dp))
-                Icon(AppIcons.Bell, "Notifications", tint = Color.White, modifier = Modifier.size(25.dp))
+                Icon(AppIcons.NfBell, "Notifications", tint = Color.White, modifier = Modifier.size(24.dp))
             }
         }
         item { DownloadsCard(nav) }
@@ -147,13 +148,7 @@ fun MyScreen(nav: Nav) {
                 PosterRow(myList) { nav.detail(it.id) }
             }
         }
-        item {
-            Spacer(Modifier.height(26.dp))
-            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                PrimeLogo { nav.prime() }
-            }
-            Spacer(Modifier.height(10.dp))
-        }
+    }
     }
 
     cwSheet?.let { title ->
@@ -338,7 +333,7 @@ private fun DownloadsCard(nav: Nav) {
             Modifier.fillMaxWidth().clickable { nav.downloads() }.padding(horizontal = 4.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(AppIcons.Download, null, tint = Color.White, modifier = Modifier.size(24.dp))
+            Icon(NfIcons.NfDownloadLine, null, tint = Color.White, modifier = Modifier.size(24.dp))
             Spacer(Modifier.width(10.dp))
             Text("Downloads", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
             Icon(AppIcons.ChevronRight, null, tint = Color.White, modifier = Modifier.size(24.dp))
@@ -355,7 +350,7 @@ private fun DownloadsCard(nav: Nav) {
                     Box(
                         Modifier.size(42.dp).clip(CircleShape).border(2.dp, Color.White.copy(alpha = 0.7f), CircleShape),
                         contentAlignment = Alignment.Center,
-                    ) { Icon(AppIcons.Download, null, tint = Color.White, modifier = Modifier.size(22.dp)) }
+                    ) { Icon(NfIcons.NfDownloadLine, null, tint = Color.White, modifier = Modifier.size(22.dp)) }
                     Spacer(Modifier.width(14.dp))
                     Text("See what you can download", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium)
                 }
@@ -373,7 +368,7 @@ private fun DownloadsCard(nav: Nav) {
                                         Modifier.align(Alignment.Center).size(34.dp).clip(CircleShape)
                                             .background(Color.Black.copy(alpha = 0.55f)),
                                         contentAlignment = Alignment.Center,
-                                    ) { Icon(AppIcons.Play, null, tint = Color.White, modifier = Modifier.size(24.dp)) }
+                                    ) { Icon(NfIcons.NfPlaySmall, null, tint = Color.White, modifier = Modifier.size(22.dp)) }
                                 }
                             }
                             Spacer(Modifier.height(4.dp))
@@ -489,13 +484,4 @@ fun MyListScreen(nav: Nav) {
     }
 }
 
-/** Amazon Prime wordmark with its smile, opening the Prime front end. */
-@Composable
-private fun PrimeLogo(onClick: () -> Unit) {
-    Box(
-        Modifier.clip(RoundedCornerShape(10.dp)).noRippleClick(onClick).padding(horizontal = 18.dp, vertical = 10.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        BrandMark(color = PrimeBlue, size = 26.sp)
-    }
-}
+

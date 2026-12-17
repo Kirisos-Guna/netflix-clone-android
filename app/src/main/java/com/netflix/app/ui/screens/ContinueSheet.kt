@@ -31,6 +31,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.netflix.app.ui.components.AppIcons
+import com.netflix.app.ui.components.NfIcons
 
 /**
  * Netflix's Continue Watching overflow menu: details, download, ratings and
@@ -74,10 +75,10 @@ fun ContinueWatchingSheet(
                 ) { Icon(AppIcons.Close, "Close", tint = Color.White, modifier = Modifier.size(22.dp)) }
             }
             SheetRow(AppIcons.Info, "Details & More", onDetails)
-            SheetRow(AppIcons.Download, "Download", onDownload)
-            SheetRow(AppIcons.ThumbDown, "Not For Me", onNotForMe)
-            SheetRow(AppIcons.ThumbUp, "I Like it", onLike)
-            SheetRow(Icons.Filled.Favorite, "Love this", onLove)
+            SheetRow(NfIcons.NfDownloadLine, "Download", onDownload)
+            SheetRow(NfIcons.NfThumbDown, "Not For Me", onNotForMe)
+            SheetRow(NfIcons.NfThumbUp, "I Like it", onLike)
+            SheetRow(NfIcons.NfDoubleThumb, "Love this", onLove)
             SheetRow(AppIcons.Close, "Remove from row", onRemove)
         }
     }

@@ -50,6 +50,14 @@ object OfflineDownloads {
 
     private lateinit var manager: DownloadManager
 
+    /**
+     * Cookie snapshot primed when a download is queued. Resolving the WebView
+     * cookie on every HLS manifest/segment request costs a IPC round-trip per
+     * segment (~2,500 requests for a feature), so reuse one snapshot instead.
+     */
+    @Volatile
+    private var sessionCookie: String = ""
+
     /** Live Download records keyed by request id, for Compose. */
     val downloads = mutableStateMapOf<String, Download>()
 
@@ -78,8 +86,10 @@ object OfflineDownloads {
             // Cookies belong to the URL being fetched, not the process, so resolve
             // them on every DataSpec instead of freezing one header at startup.
             upstream = ResolvingDataSource.Factory(base) { spec ->
-                val cookie = CookieManager.getInstance().getCookie(spec.uri.toString())
-                    ?: CookieManager.getInstance().getCookie(NetMirrorSession.SITE_HOME)
+                val cookie = sessionCookie.ifBlank {
+                    CookieManager.getInstance().getCookie(spec.uri.toString())
+                        ?: CookieManager.getInstance().getCookie(NetMirrorSession.SITE_HOME)
+                }
                 val headers = buildMap {
                     put("User-Agent", NetMirrorSession.WEB_UA)
                     put("Referer", NetMirrorApi.REFERER)
@@ -132,6 +142,35 @@ object OfflineDownloads {
         downloads.putAll(next)
     }
 
+    /**
+     * Folds the manager's live in-memory rows (real-time percentDownloaded)
+     * over the persisted index rows, so progress UIs tick smoothly between
+     * state-change callbacks. Cheap to call on a timer.
+     */
+    @OptIn(UnstableApi::class)
+    fun refreshLive() {
+        if (!initialized) return
+        runCatching {
+            val live = manager.currentDownloads
+            if (live.isEmpty()) return
+            var changed = false
+            val next = LinkedHashMap(downloads)
+            live.forEach { d ->
+                val prev = next[d.request.id]
+                if (prev == null || prev.percentDownloaded != d.percentDownloaded || prev.state != d.state ||
+                    prev.bytesDownloaded != d.bytesDownloaded || prev.stopReason != d.stopReason
+                ) {
+                    next[d.request.id] = d
+                    changed = true
+                }
+            }
+            if (changed) {
+                downloads.clear()
+                downloads.putAll(next)
+            }
+        }
+    }
+
     fun get(id: String): Download? = downloads[id]
 
     fun cacheFactory(): CacheDataSource.Factory = CacheDataSource.Factory()
@@ -158,30 +197,43 @@ object OfflineDownloads {
             onResult(Result.failure(IllegalStateException("Already downloaded")))
             return
         }
+        // Prime the cookie snapshot once, before the downloader starts hitting
+        // the manifest and segments from its own worker threads.
+        runCatching {
+            val cookie = CookieManager.getInstance().getCookie(url)
+                ?: CookieManager.getInstance().getCookie(NetMirrorSession.SITE_HOME)
+            if (!cookie.isNullOrBlank()) sessionCookie = cookie
+        }
         val item = MediaItem.Builder()
             .setUri(url)
             .setMimeType(MimeTypes.APPLICATION_M3U8)
             .build()
+        // Exact height window: setting only maxVideoSize let ExoPlayer pick the
+        // 720p AND 480p variants at once (half the bandwidth wasted; 931 MB for
+        // a 2h21m movie). Min height == requested height forces one rendition.
+        val exactWidth = when (videoHeight) {
+            1080 -> 1920
+            720 -> 1280
+            480 -> 854
+            else -> 0
+        }
         val params = TrackSelectionParameters.Builder()
             // One rendition at the operator's chosen height, not every HLS variant.
-            .setMaxVideoSize(
-                when (videoHeight) {
-                    1080 -> 1920
-                    720 -> 1280
-                    480 -> 854
-                    else -> 640
-                },
-                videoHeight,
-            )
-            .setMaxVideoBitrate(
-                when (videoHeight) {
-                    1080 -> 5_000_000
-                    720 -> 2_500_000
-                    480 -> 1_200_000
-                    else -> 700_000
-                },
-            )
             .apply {
+                if (exactWidth > 0) {
+                    setMinVideoSize(1, videoHeight)
+                    setMaxVideoSize(exactWidth, videoHeight)
+                } else {
+                    setMaxVideoSize(1280, videoHeight)
+                }
+                setMaxVideoBitrate(
+                    when (videoHeight) {
+                        1080 -> 12_000_000
+                        720 -> 2_500_000
+                        480 -> 1_200_000
+                        else -> 700_000
+                    },
+                )
                 if (audioLanguage.isNotBlank()) setPreferredAudioLanguage(audioLanguage)
                 if (textLanguage.isNotBlank()) {
                     setPreferredTextLanguage(textLanguage)
@@ -242,10 +294,42 @@ object OfflineDownloads {
         val queued: Boolean,
         val percent: Int,
         val paused: Boolean,
+        val failed: Boolean = false,
     )
 
     /** Non-zero stop reason that marks a download paused by the operator. */
-    private const val PAUSE_REASON = 1000
+    const val PAUSE_REASON = 1000
+
+    /** True when this download row is sitting paused by the operator. */
+    fun isPaused(download: Download): Boolean = download.stopReason == PAUSE_REASON
+
+    /** Pause every active/queued download for this profile (menu "Pause All"). */
+    @OptIn(UnstableApi::class)
+    fun pauseAll(profileId: String?) {
+        if (!initialized) return
+        val owner = profileId?.takeIf { it.isNotBlank() }
+        downloads.values.toList().forEach { d ->
+            val meta = DownloadMeta.from(d.request.data.toString(Charsets.UTF_8)) ?: return@forEach
+            if (owner != null && !meta.profileId.isNullOrBlank() && meta.profileId != owner) return@forEach
+            if (d.state == Download.STATE_DOWNLOADING || d.state == Download.STATE_QUEUED) {
+                manager.setStopReason(d.request.id, PAUSE_REASON)
+            }
+        }
+        refresh()
+    }
+
+    /** Resume every paused download for this profile (menu "Resume All"). */
+    @OptIn(UnstableApi::class)
+    fun resumeAll(profileId: String?) {
+        if (!initialized) return
+        val owner = profileId?.takeIf { it.isNotBlank() }
+        downloads.values.toList().forEach { d ->
+            val meta = DownloadMeta.from(d.request.data.toString(Charsets.UTF_8)) ?: return@forEach
+            if (owner != null && !meta.profileId.isNullOrBlank() && meta.profileId != owner) return@forEach
+            if (d.stopReason == PAUSE_REASON) manager.addDownload(d.request)
+        }
+        refresh()
+    }
 
     @OptIn(UnstableApi::class)
     fun pause(id: String) {
@@ -283,11 +367,13 @@ object OfflineDownloads {
         return PlayDownloadStatus(
             id = d.request.id,
             completed = d.state == Download.STATE_COMPLETED,
-            // Nothing downloaded yet: the manager reports 0 (or -1) until the
-            // first bytes land, and that reads as "Waiting", not "Downloading 0%".
-            queued = !paused && (d.state == Download.STATE_QUEUED || pct <= 0f),
+            // "Waiting" means nothing is on disk yet. A resume of a partly
+            // downloaded copy keeps its percentage instead of dropping back to
+            // an indefinite label for a couple of seconds.
+            queued = !paused && pct <= 0f,
             percent = pct.toInt().coerceIn(0, 100),
             paused = paused,
+            failed = d.state == Download.STATE_FAILED,
         )
     }
 

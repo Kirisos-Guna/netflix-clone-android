@@ -17,6 +17,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -111,10 +112,15 @@ fun DetailsScreen(
     // cast, episodes, every season) comes from the site's post.php on open.
     var t by remember(id) { mutableStateOf(PrimeRepo.byId(id)) }
     var loading by remember(id) { mutableStateOf(t == null) }
+    // Related is ranked from genre/franchise similarity once details land.
+    var related by remember(id) { mutableStateOf<List<Title>>(emptyList()) }
+    var relatedLoading by remember(id) { mutableStateOf(true) }
     LaunchedEffect(id) {
         val full = PrimeRepo.details(id)
         if (full != null) t = full
         loading = false
+        related = PrimeRepo.related(full ?: t ?: return@LaunchedEffect)
+        relatedLoading = false
     }
     val title = t
     if (title == null) {
@@ -129,7 +135,6 @@ fun DetailsScreen(
     var tab by rememberSaveable(id) { mutableIntStateOf(0) }
     var tabTouched by rememberSaveable(id) { mutableStateOf(false) }
     var season by rememberSaveable(id) { mutableIntStateOf(1) }
-    val related = remember(title.id, title.seasons.size) { PrimeRepo.related(title) }
     val scope = rememberCoroutineScope()
 
     fun pickSeason(number: Int) {
@@ -170,7 +175,15 @@ fun DetailsScreen(
                         }
                     }
                 }
-                "Related" -> items(related.chunked(3)) { row ->
+                "Related" -> if (related.isEmpty() && relatedLoading) {
+                    item {
+                        Box(Modifier.fillMaxWidth().padding(vertical = 32.dp), contentAlignment = Alignment.Center) {
+                            androidx.compose.material3.CircularProgressIndicator(
+                                color = SB.Accent, strokeWidth = 2.dp, modifier = Modifier.size(24.dp),
+                            )
+                        }
+                    }
+                } else items(related.chunked(3)) { row ->
                     Row(Modifier.padding(horizontal = 16.dp, vertical = 5.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         row.forEach { r -> Box(Modifier.weight(1f)) { PortraitCard(r, width = 400.dp) { onOpen(r.id) } } }
                         repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
@@ -209,11 +222,11 @@ private fun Info(t: Title, season: Int, onPlay: (String, Int, Int) -> Unit, onRe
     var expanded by remember { mutableStateOf(false) }
     var showAudioSheet by remember { mutableStateOf(false) }
     val downloadKey = if (isSeries) AppState.epKey(t.id, season, 1) else t.id
-    Column(Modifier.padding(horizontal = 18.dp)) {
+    Column(Modifier.padding(horizontal = 20.dp)) {
         Spacer(Modifier.height(10.dp))
         BadgeRankRow(t)
         Spacer(Modifier.height(8.dp))
-        IncludedTag(size = 14)
+        IncludedTag(size = 12)
         Spacer(Modifier.height(18.dp))
 
         // White Play button ? resumes the saved episode and position.
@@ -225,8 +238,8 @@ private fun Info(t: Title, season: Int, onPlay: (String, Int, Int) -> Unit, onRe
             Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Color.White)
                 .clickable { onPlay(t.id, playSeason, playEpisode) },
         ) {
-            Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Filled.PlayArrow, null, tint = Color.Black, modifier = Modifier.size(28.dp))
+            Row(Modifier.fillMaxWidth().padding(vertical = 13.dp), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.PlayArrow, null, tint = Color.Black, modifier = Modifier.size(30.dp))
                 Spacer(Modifier.width(9.dp))
                 Text(
                     when {
@@ -237,7 +250,7 @@ private fun Info(t: Title, season: Int, onPlay: (String, Int, Int) -> Unit, onRe
                         isSeries -> "Play S$season E1"
                         else -> "Play"
                     },
-                    color = Color.Black, fontSize = 16.sp,
+                    color = Color.Black, fontSize = 18.sp,
                 )
             }
         }
@@ -250,7 +263,7 @@ private fun Info(t: Title, season: Int, onPlay: (String, Int, Int) -> Unit, onRe
                     Box(Modifier.fillMaxWidth(p).height(4.dp).clip(RoundedCornerShape(2.dp)).background(Color.White))
                 }
                 Spacer(Modifier.width(14.dp))
-                Text("${(total * (1 - p)).toInt()}min left", color = Color.White, fontSize = 12.sp)
+                Text("${(total * (1 - p)).toInt()}min left", color = Color.White, fontSize = 11.sp)
             }
         }
         Spacer(Modifier.height(12.dp))
@@ -262,7 +275,7 @@ private fun Info(t: Title, season: Int, onPlay: (String, Int, Int) -> Unit, onRe
             onDone = { Toast.makeText(ctx, "Downloaded. Find it in Downloads.", Toast.LENGTH_SHORT).show() },
             onStart = { showAudioSheet = true },
         )
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(28.dp))
 
         // Outlined pill actions
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -279,17 +292,21 @@ private fun Info(t: Title, season: Int, onPlay: (String, Int, Int) -> Unit, onRe
         Spacer(Modifier.height(18.dp))
 
         // Maturity + genres
-        Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Text(
-                t.maturity, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold,
-                modifier = Modifier.clip(RoundedCornerShape(4.dp)).background(SB.Surface2).padding(horizontal = 8.dp, vertical = 3.dp),
+                t.maturity, color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.clip(RoundedCornerShape(4.dp)).background(SB.Surface2).padding(horizontal = 7.dp, vertical = 2.dp),
             )
-            t.genres.forEach { Text("   $it", color = SB.Header, fontSize = 14.sp) }
+            t.genres.forEach { Text(it, color = SB.Header, fontSize = 15.sp) }
         }
         Spacer(Modifier.height(10.dp))
         Text(
             t.synopsis + if (expanded) " Starring ${t.cast.joinToString()}. Directed by ${t.director}." else "",
-            color = SB.TextDim, fontSize = 14.sp, lineHeight = 19.sp,
+            color = SB.TextDim, fontSize = 16.sp, lineHeight = 20.sp,
             maxLines = if (expanded) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.animateContentSize().clickable { expanded = !expanded },
         )
@@ -297,7 +314,7 @@ private fun Info(t: Title, season: Int, onPlay: (String, Int, Int) -> Unit, onRe
 
         // Stats row between dividers
         Divider()
-        Row(Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
+        Row(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
             Stat("Ratings", Modifier.weight(1f)) {
                 Icon(Icons.Filled.Star, null, tint = SB.Gold, modifier = Modifier.size(18.dp))
                 Text(" ${"%.1f".format(t.rating / 2)}/5", color = Color.White, fontSize = 15.sp)
@@ -307,7 +324,7 @@ private fun Info(t: Title, season: Int, onPlay: (String, Int, Int) -> Unit, onRe
             else Stat("Runtime", Modifier.weight(1f)) { Text("${t.minutes / 60}h ${t.minutes % 60}m", color = Color.White, fontSize = 15.sp) }
         }
         Divider()
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(26.dp))
     }
 
     if (showAudioSheet) {
@@ -329,7 +346,7 @@ private fun Divider() = Box(Modifier.fillMaxWidth().height(1.dp).background(SB.S
 @Composable
 private fun Stat(label: String, modifier: Modifier, value: @Composable () -> Unit) {
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(label, color = SB.TextDim, fontSize = 11.sp)
+        Text(label, color = SB.TextDim, fontSize = 12.sp)
         Spacer(Modifier.height(2.dp))
         Row(verticalAlignment = Alignment.CenterVertically) { value() }
     }
@@ -346,9 +363,9 @@ private fun Pill(icon: ImageVector, label: String, active: Boolean = false, onCl
             icon,
             transitionSpec = { scaleIn(spring(Spring.DampingRatioMediumBouncy)) + fadeIn() togetherWith fadeOut() },
             label = "pill",
-        ) { ic -> Icon(ic, null, tint = if (active) SB.Accent else Color.White, modifier = Modifier.size(19.dp)) }
+        ) { ic -> Icon(ic, null, tint = if (active) SB.Accent else Color.White, modifier = Modifier.size(20.dp)) }
         Spacer(Modifier.width(7.dp))
-        Text(label, color = Color.White, fontSize = 13.sp)
+        Text(label, color = Color.White, fontSize = 15.sp)
     }
 }
 
@@ -383,7 +400,7 @@ private fun DownloadBar(key: String, what: String?, onDone: () -> Unit, onStart:
         Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
             DownloadIndicator(d, 24.dp)
             Spacer(Modifier.width(10.dp))
-            AnimatedContent(label, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "dlLabel") { Text(it, color = Color.White, fontSize = 15.sp) }
+            AnimatedContent(label, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "dlLabel") { Text(it, color = Color.White, fontSize = 17.sp) }
         }
     }
 }
@@ -398,16 +415,16 @@ private fun SeasonRow(t: Title, season: Int, onPick: (Int) -> Unit) {
     val done = states.count { it?.status == DlStatus.Done }
     val busy = states.count { it != null && it.status != DlStatus.Done }
 
-    Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp).padding(bottom = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 30.dp), verticalAlignment = Alignment.CenterVertically) {
         Row(
             Modifier.clip(RoundedCornerShape(10.dp)).border(1.dp, SB.Outline, RoundedCornerShape(10.dp))
-                .clickable(enabled = t.seasons.size > 1) { open = true }.padding(horizontal = 16.dp, vertical = 12.dp),
+                .clickable(enabled = t.seasons.size > 1) { open = true }.padding(horizontal = 14.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text("Season $season", color = Color.White, fontSize = 16.sp)
             Text(" (${eps.size} episodes)", color = SB.TextDim, fontSize = 12.sp)
-            Spacer(Modifier.width(10.dp))
-            Icon(Icons.Filled.KeyboardArrowDown, null, tint = Color.White)
+            Spacer(Modifier.width(8.dp))
+            Icon(Icons.Filled.KeyboardArrowDown, null, tint = Color.White, modifier = Modifier.size(20.dp))
         }
         Spacer(Modifier.width(10.dp))
         Row(
@@ -421,7 +438,7 @@ private fun SeasonRow(t: Title, season: Int, onPick: (Int) -> Unit) {
                 busy > 0 -> com.netflix.app.prime.data.DlState(states.sumOf { (it?.progress ?: 0f).toDouble() }.toFloat() / eps.size, DlStatus.Downloading, 0)
                 else -> null
             }
-            DownloadIndicator(agg, 28.dp)
+            DownloadIndicator(agg, 24.dp)
             Spacer(Modifier.width(10.dp))
             Text(
                 when {
@@ -493,26 +510,37 @@ private fun SeasonRow(t: Title, season: Int, onPick: (Int) -> Unit) {
 
 @Composable
 private fun Tabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 28.dp)) {
-        tabs.forEachIndexed { i, label ->
-            val on = i == selected
-            Column(Modifier.weight(1f).clickable { onSelect(i) }, horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(label, color = if (on) Color.White else SB.TextDim, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.height(10.dp))
-                Box(Modifier.fillMaxWidth().height(3.dp).background(if (on) SB.Accent else SB.Surface2))
+    // Original layout: hairline inset 20dp, tabs from the left with 19dp inner
+    // padding each (underline matches the tab's text+padding), 19sp bold labels.
+    Box(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+        Box(
+            Modifier.align(Alignment.BottomStart).fillMaxWidth().height(2.dp)
+                .background(SB.Surface2),
+        )
+        Row {
+            tabs.forEachIndexed { i, label ->
+                val on = i == selected
+                Column(
+                    Modifier.width(IntrinsicSize.Max).clickable { onSelect(i) }.padding(horizontal = 19.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(label, color = if (on) Color.White else SB.TextDim, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(10.dp))
+                    Box(Modifier.fillMaxWidth().height(2.dp).background(if (on) SB.Accent else Color.Transparent))
+                }
             }
         }
     }
-    Spacer(Modifier.height(14.dp))
+    Spacer(Modifier.height(20.dp))
 }
 
 @Composable
 private fun EpisodeRow(t: Title, ep: Episode, onPlay: () -> Unit) {
     val key = AppState.epKey(t.id, ep.season, ep.number)
     val d = AppState.downloads[key]
-    Column(Modifier.fillMaxWidth().clickable(onClick = onPlay).padding(horizontal = 18.dp, vertical = 12.dp)) {
+    Column(Modifier.fillMaxWidth().clickable(onClick = onPlay).padding(horizontal = 20.dp, vertical = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.width(150.dp).aspectRatio(16f / 9f).clip(RoundedCornerShape(8.dp)).background(SB.Surface2)) {
+            Box(Modifier.width(148.dp).aspectRatio(16f / 9f).clip(RoundedCornerShape(8.dp)).background(SB.Surface2)) {
                 // Each episode has its own still at the site's card path, keyed by
                 // the episode's play id ? not the series poster.
                 AsyncImage(
@@ -525,20 +553,20 @@ private fun EpisodeRow(t: Title, ep: Episode, onPlay: () -> Unit) {
             }
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
-                Text("${ep.number}. ${ep.title}", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 2)
+                Text("${ep.number}. ${ep.title}", color = Color.White, fontSize = 14.sp, lineHeight = 16.sp, fontWeight = FontWeight.Bold, maxLines = 2)
                 Spacer(Modifier.height(2.dp))
                 Text(
                     if (d != null && d.status != DlStatus.Done) "${ep.minutes}min  ${com.netflix.app.prime.ui.components.dlLabel(d)}" else "${ep.minutes}min  ${ep.airDate}",
-                    color = SB.TextDim, fontSize = 12.sp,
+                    color = SB.TextDim, fontSize = 12.sp, lineHeight = 14.sp,
                 )
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(2.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        t.maturity, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                        t.maturity, color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold,
                         modifier = Modifier.clip(RoundedCornerShape(3.dp)).background(SB.Surface2).padding(horizontal = 5.dp, vertical = 1.dp),
                     )
                     Spacer(Modifier.width(6.dp))
-                    Icon(Icons.Filled.ClosedCaption, "Subtitles", tint = SB.TextDim, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Filled.ClosedCaption, "Subtitles", tint = SB.TextDim, modifier = Modifier.size(16.dp))
                 }
             }
             Box(Modifier.size(48.dp).clip(CircleShape).clickable { AppState.onDownloadTap(key) }, contentAlignment = Alignment.Center) {
@@ -546,13 +574,13 @@ private fun EpisodeRow(t: Title, ep: Episode, onPlay: () -> Unit) {
             }
         }
         Spacer(Modifier.height(10.dp))
-        Text(ep.synopsis, color = SB.TextDim, fontSize = 14.sp, lineHeight = 19.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+        Text(ep.synopsis, color = SB.TextDim, fontSize = 15.sp, lineHeight = 20.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
     }
 }
 
 @Composable
 private fun DetailsTab(t: Title) {
-    Column(Modifier.padding(horizontal = 18.dp, vertical = 8.dp)) {
+    Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
         Text("Review ratings", color = SB.Header, fontSize = 16.sp)
         Spacer(Modifier.height(12.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(28.dp)) {

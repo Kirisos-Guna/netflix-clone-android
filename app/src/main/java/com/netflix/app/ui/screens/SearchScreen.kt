@@ -128,7 +128,7 @@ fun SearchScreen(nav: Nav) {
                     }
                     BasicTextField(
                         q, { q = it }, singleLine = true,
-                        textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
+                        textStyle = TextStyle(color = Color.White, fontSize = 15.sp, fontFamily = com.netflix.app.ui.theme.AppFont),
                         cursorBrush = SolidColor(Color.White),
                         modifier = Modifier.fillMaxWidth().focusRequester(focus),
                     )

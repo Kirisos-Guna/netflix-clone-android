@@ -1,9 +1,14 @@
 package com.netflix.app.prime.ui.theme
 
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.Color
+import com.netflix.app.ui.theme.AppFont
+import com.netflix.app.ui.theme.AppTypography
+import androidx.compose.ui.unit.sp
 
 object SB {
     val Bg = Color(0xFF00050D)
@@ -19,6 +24,7 @@ object SB {
 
 @Composable
 fun PrimeTheme(content: @Composable () -> Unit) {
+    // Bundled Netflix Sans so a phone's custom system font never changes the metrics.
     MaterialTheme(
         colorScheme = darkColorScheme(
             primary = SB.Accent,
@@ -31,6 +37,15 @@ fun PrimeTheme(content: @Composable () -> Unit) {
             onSurfaceVariant = SB.TextDim,
             surfaceContainer = SB.Surface,
         ),
-        content = content,
-    )
+        typography = AppTypography,
+    ) {
+        CompositionLocalProvider(
+            LocalTextStyle provides LocalTextStyle.current.copy(
+                fontFamily = AppFont,
+                letterSpacing = 0.sp,
+            ),
+        ) {
+            content()
+        }
+    }
 }

@@ -104,16 +104,16 @@ fun MyStuffScreen(onOpen: (String) -> Unit, onSettings: () -> Unit, onBrowse: ()
     Box(Modifier.fillMaxSize().background(SB.Bg)) {
         Starfield(Modifier.fillMaxSize())
         Column(Modifier.fillMaxSize().statusBarsPadding()) {
-            Row(Modifier.fillMaxWidth().padding(start = 18.dp, end = 12.dp, top = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Row(
                     Modifier.clip(RoundedCornerShape(10.dp)).clickable { profilesOpen = true }.padding(4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    ProfileAvatar()
-                    Spacer(Modifier.width(12.dp))
+                    ProfileAvatar(size = 24.dp)
+                    Spacer(Modifier.width(10.dp))
                     Column {
-                        Text(AppState.profileName, color = Color.White, fontSize = 19.sp)
-                        Text("Switch profiles", color = SB.TextDim, fontSize = 15.sp)
+                        Text(AppState.profileName, color = Color.White, fontSize = 16.sp)
+                        Text("Switch profiles", color = SB.TextDim, fontSize = 12.sp)
                     }
                 }
                 Spacer(Modifier.weight(1f))
@@ -122,7 +122,7 @@ fun MyStuffScreen(onOpen: (String) -> Unit, onSettings: () -> Unit, onBrowse: ()
                     modifier = Modifier.clip(CircleShape).clickable(onClick = onSettings).padding(8.dp).size(32.dp),
                 )
             }
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(18.dp))
             UnderlineTabs(listOf("Watchlist", "Purchases", "Favorites"), tab) { tab = it }
 
             AnimatedContent(tab, transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(150)) }, label = "tab") { t ->
@@ -130,9 +130,8 @@ fun MyStuffScreen(onOpen: (String) -> Unit, onSettings: () -> Unit, onBrowse: ()
                     0 -> {
                         val list = AppState.watchlist.map { PrimeRepo.titleOrStub(it) }
                         if (list.isEmpty()) EmptyState(
-                            "Save now, watch later",
-                            "Add movies and shows to your Watchlist and they'll be waiting here for you.",
-                            "Browse titles", onBrowse,
+                            "Browse now, watch later",
+                            "Your Watchlist is shared across all of your devices.",
                         ) else LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             item { Text("${list.size} titles", color = SB.TextDim, fontSize = 14.sp, modifier = Modifier.padding(bottom = 4.dp)) }
                             items(list.chunked(3), key = { r -> r.joinToString { it.id } }) { row ->
@@ -181,7 +180,9 @@ fun MyStuffScreen(onOpen: (String) -> Unit, onSettings: () -> Unit, onBrowse: ()
 
 @Composable
 fun UnderlineTabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Unit) {
-    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+    // Original Prime sizes/placement: equal thirds across the full width, 20sp
+    // bold labels, 2dp white underline on the selected third over a hairline.
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
         val w = maxWidth / tabs.size
         val x by animateDpAsState(w * selected, label = "tabx")
         Column {
@@ -190,25 +191,23 @@ fun UnderlineTabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Unit) {
                     Text(
                         label,
                         color = if (i == selected) Color.White else SB.Header,
-                        fontSize = 22.sp,
+                        fontSize = 20.sp,
                         fontWeight = FontWeight.Bold,
                         textAlign = TextAlign.Center,
-                        // Custom system fonts can be much wider than Roboto; step
-                        // the size down instead of breaking "Watchlist" mid-word.
                         maxLines = 1,
                         softWrap = false,
                         autoSize = TextAutoSize.StepBased(
                             minFontSize = 11.sp,
-                            maxFontSize = 22.sp,
+                            maxFontSize = 20.sp,
                             stepSize = 1.sp,
                         ),
                         modifier = Modifier.width(w).clickable { onSelect(i) }.padding(vertical = 10.dp),
                     )
                 }
             }
-            Box(Modifier.fillMaxWidth().height(3.dp)) {
+            Box(Modifier.fillMaxWidth().height(2.dp)) {
                 Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(1.dp).background(SB.Surface2))
-                Box(Modifier.offset(x = x).width(w).height(3.dp).background(Color.White))
+                Box(Modifier.offset(x = x).width(w).height(2.dp).background(Color.White))
             }
         }
     }
@@ -221,9 +220,9 @@ private fun EmptyState(title: String, body: String, action: String? = null, onAc
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        Text(title, color = Color.White, fontSize = 32.sp, fontWeight = FontWeight.ExtraBold, textAlign = TextAlign.Center, lineHeight = 36.sp)
+        Text(title, color = Color.White, fontSize = 32.sp, fontWeight = FontWeight.ExtraBold, textAlign = TextAlign.Center, lineHeight = 35.sp)
         Spacer(Modifier.height(14.dp))
-        Text(body, color = if (filled) Color.White else SB.TextDim, fontSize = 17.sp, textAlign = TextAlign.Center, lineHeight = 22.sp)
+        Text(body, color = if (filled) Color.White else SB.TextDim, fontSize = 16.sp, textAlign = TextAlign.Center, lineHeight = 20.sp)
         if (action != null) {
             Spacer(Modifier.height(22.dp))
             Text(
