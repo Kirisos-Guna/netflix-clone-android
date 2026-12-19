@@ -37,7 +37,12 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -45,11 +50,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.netflix.app.prime.data.AppState
 import com.netflix.app.prime.data.DlStatus
 import com.netflix.app.prime.data.Kind
+import com.netflix.app.prime.data.PrimeRepo
 import com.netflix.app.prime.data.Title
 import com.netflix.app.prime.ui.theme.SB
 import kotlinx.coroutines.launch
@@ -70,7 +77,23 @@ fun ContinueSheet(
     fun close(after: () -> Unit = {}) {
         scope.launch { state.hide() }.invokeOnCompletion { onDismiss(); after() }
     }
-    val series = t.kind == Kind.Series
+    // Continue cards come from ids saved in progress; when that id is not in
+    // the loaded rail cache it is a stub (no name, no maturity, Movie kind),
+    // which left the header blank and drew an empty rating pill. Hydrate the
+    // real post metadata (cached) and bind the sheet to it.
+    var info by remember(t.id) { mutableStateOf(t) }
+    LaunchedEffect(t.id) {
+        val cur = info
+        if (cur.name.isBlank() || cur.maturity.isBlank()) {
+            val cached = PrimeRepo.byId(t.id)
+            if (cached != null && cached.name.isNotBlank() && cached.maturity.isNotBlank()) {
+                info = cached
+            } else {
+                PrimeRepo.details(t.id)?.let { info = it }
+            }
+        }
+    }
+    val series = info.kind == Kind.Series || t.resumeSeason > 0
     val ep = if (series) " Episode 1" else ""
 
     ModalBottomSheet(
@@ -85,18 +108,25 @@ fun ContinueSheet(
     ) {
         Column(Modifier.navigationBarsPadding().padding(bottom = 18.dp)) {
             Row(Modifier.fillMaxWidth().padding(start = 24.dp, end = 16.dp, top = 10.dp, bottom = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(t.name, color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.ExtraBold, modifier = Modifier.weight(1f))
+                Text(
+                    info.name, color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.ExtraBold,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
+                )
                 Icon(
                     Icons.Filled.Close, "Close", tint = SB.Header,
                     modifier = Modifier.clip(CircleShape).clickable { close() }.padding(6.dp).size(30.dp),
                 )
             }
             Box(Modifier.fillMaxWidth().height(1.dp).background(SB.Surface2))
-            Text(
-                t.maturity, color = Color.White, fontSize = 15.sp,
-                modifier = Modifier.padding(start = 24.dp, top = 16.dp, bottom = 4.dp).clip(RoundedCornerShape(5.dp))
-                    .background(SB.Surface2).padding(horizontal = 9.dp, vertical = 4.dp),
-            )
+            // Rating chip only when the title carries one: an empty Text in the
+            // padded pill rendered as a stray rounded box above "Resume".
+            if (info.maturity.isNotBlank()) {
+                Text(
+                    info.maturity, color = Color.White, fontSize = 15.sp,
+                    modifier = Modifier.padding(start = 24.dp, top = 16.dp, bottom = 4.dp).clip(RoundedCornerShape(5.dp))
+                        .background(SB.Surface2).padding(horizontal = 9.dp, vertical = 4.dp),
+                )
+            }
             SheetItem(Icons.Filled.PlayArrow, "Resume$ep") { close { onPlay(t.id) } }
             SheetItem(Icons.Filled.Replay, if (series) "Watch$ep again" else "Watch again") { close { onRestart(t.id) } }
 

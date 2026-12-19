@@ -1,24 +1,18 @@
 package com.netflix.app.hotstar.ui
 
-import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ActivityInfo
-import android.graphics.Bitmap
 import android.media.AudioManager
-import android.os.Handler
-import android.os.Looper
 import android.provider.Settings
+import android.util.TypedValue
+import android.webkit.CookieManager
 import android.widget.Toast
-import android.webkit.JavascriptInterface
-import android.webkit.WebResourceError
-import android.webkit.WebResourceRequest
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
+import androidx.annotation.OptIn
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -60,6 +54,7 @@ import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.VolumeUp
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -68,6 +63,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -86,13 +82,30 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.ResolvingDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.CaptionStyleCompat
+import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.netflix.app.data.NetMirrorSession
 import com.netflix.app.hotstar.data.ContinueStore
@@ -102,10 +115,10 @@ import com.netflix.app.hotstar.data.HsSite
 import com.netflix.app.hotstar.data.HsRepo
 import com.netflix.app.hotstar.data.HsTitle
 import com.netflix.app.ui.components.AppIcons
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import org.json.JSONArray
-import org.json.JSONObject
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 private val PlayerBg = Color(0xFF0B0B10)
@@ -114,74 +127,71 @@ private val SpeedValues = floatArrayOf(0.5f, 0.75f, 1f, 1.25f, 1.5f)
 private val SpeedLabels = listOf("0.5x", "0.75x", "1x", "1.25x", "1.5x")
 
 private data class Track(val i: Int, val name: String, val lang: String)
-private data class QualityLevel(val i: Int, val h: Int, val label: String)
 
 private class SitePlayerState {
     var position by mutableFloatStateOf(0f)
     var duration by mutableFloatStateOf(0f)
-    var playing by mutableStateOf(true)
+    var playing by mutableStateOf(false)
     var ready by mutableStateOf(false)
+    var buffering by mutableStateOf(true)
     var audio by mutableStateOf<List<Track>>(emptyList())
     var text by mutableStateOf<List<Track>>(emptyList())
     var curAudio by mutableIntStateOf(-1)
-    var curText by mutableIntStateOf(-1)
-    var quality by mutableStateOf<List<QualityLevel>>(emptyList())
-    var curQuality by mutableIntStateOf(-1)
+    var curText by mutableIntStateOf(0)
 }
 
-private class Bridge(private val handler: Handler, private val sink: (String) -> Unit) {
-    @android.webkit.JavascriptInterface
-    fun onState(json: String) {
-        handler.post { sink(json) }
+/** HLS language code (ISO 639-1 or 639-2) / playlist label to the player's language row. */
+private fun hsLangName(code: String): String {
+    val key = code.trim().lowercase().substringBefore('-')
+    return when (key) {
+        "tam", "ta" -> "Tamil"
+        "hin", "hi" -> "Hindi"
+        "mal", "ml" -> "Malayalam"
+        "tel", "te" -> "Telugu"
+        "kan", "kn" -> "Kannada"
+        "eng", "en" -> "English"
+        "mar", "mr" -> "Marathi"
+        "ben", "bn" -> "Bengali"
+        "guj", "gu" -> "Gujarati"
+        "pan", "pun", "pa" -> "Punjabi"
+        "bho" -> "Bhojpuri"
+        "urd", "ur" -> "Urdu"
+        "ori", "ory", "or" -> "Odia"
+        "asm", "as" -> "Assamese"
+        "san", "sa" -> "Sanskrit"
+        "ara", "ar" -> "Arabic"
+        "spa", "es" -> "Spanish"
+        "fra", "fre", "fr" -> "French"
+        "deu", "ger", "de" -> "German"
+        "jpn", "ja" -> "Japanese"
+        "kor", "ko" -> "Korean"
+        "zho", "chi", "zh" -> "Chinese"
+        "" -> "Original"
+        else -> code.trim().replaceFirstChar { it.uppercase() }
     }
 }
 
-private const val HIDE_SITE_UI = """
-(function(){
-  try{
-    var st=document.createElement('style');
-    st.textContent='html,body,*{pointer-events:none!important;} video{width:100%!important;height:100%!important;object-fit:contain!important;background:#000;} .jw-controls,.jw-logo,.jw-title,.jw-display,.jw-watermark,.jw-ad,.jw-preview,.jw-pip-container{display:none!important;visibility:hidden!important;}'+
-      '.jw-text-track-cue,.jw-text-track-display,.jw-captions-text,.jw-captions-window{background:transparent!important;background-color:transparent!important;text-shadow:0 0 5px rgba(0,0,0,.95),0 2px 3px rgba(0,0,0,.95)!important;}';
-    (document.head||document.documentElement).appendChild(st);
-  }catch(e){}
-})()
-"""
-
-private const val POLL = """
-(function(){
-  if(window.__hsPoll) return;
-  window.__hsPoll=true;
-  function tracks(){
-    var a=[],t=[];
-    try{ var jw=window.jwplayer&&window.jwplayer(); if(jw&&jw.getAudioTracks){ var at=jw.getAudioTracks(); for(var i=0;i<at.length;i++){ a.push({i:i,name:(at[i].name||at[i].label||at[i].language||('Audio '+(i+1))),lang:(at[i].language||'')}); } } }catch(e){}
-    try{ var jw2=window.jwplayer&&window.jwplayer(); if(jw2&&jw2.getCaptionsList){ var tt=jw2.getCaptionsList(); for(var i=0;i<tt.length;i++){ t.push({i:i,name:(tt[i].label||tt[i].language||('Subtitles '+(i+1))),lang:(tt[i].language||'')}); } } }catch(e){}
-    if(!t.length){ var v=document.querySelector('video'); if(v&&v.textTracks){ for(var i=0;i<v.textTracks.length;i++){ t.push({i:i,name:(v.textTracks[i].label||v.textTracks[i].language||('Subtitles '+(i+1))),lang:(v.textTracks[i].language||'')}); } } }
-    return {a:a,t:t};
-  }
-  setInterval(function(){
-    try{
-      var v=document.querySelector('video');
-      var tk=tracks();
-      var s={pos:v?Math.round(v.currentTime*1000):0,dur:v?Math.round((v.duration||0)*1000):0,paused:v?v.paused:true,audio:tk.a,text:tk.t,curAudio:-1,curText:-1,quality:[],curQuality:-1};
-      try{ var jw=window.jwplayer&&window.jwplayer(); if(jw){
-        if(typeof jw.getCurrentAudioTrack==='function') s.curAudio=jw.getCurrentAudioTrack();
-        if(typeof jw.getCurrentCaptions==='function') s.curText=jw.getCurrentCaptions();
-        if(typeof jw.getQualityLevels==='function'){ var ql=jw.getQualityLevels()||[]; for(var qi=0;qi<ql.length;qi++){ var qq=ql[qi]||{}; s.quality.push({i:(qq.index!==undefined?qq.index:qi),h:(qq.height||0),label:(qq.label||'')}); } }
-        if(typeof jw.getCurrentQuality==='function') s.curQuality=jw.getCurrentQuality();
-      } }catch(e){}
-      HotstarBridge.onState(JSON.stringify(s));
-    }catch(e){}
-  },500);
-  setTimeout(function(){ var v=document.querySelector('video'); if(v){ try{v.muted=false;v.volume=1;v.play();}catch(e){} } },700);
-})()
-"""
+private fun hsTrackName(format: Format): String {
+    val label = format.label?.trim().orEmpty()
+    if (label.isNotEmpty()) {
+        val cleaned = cleanTrackName(label)
+        // HLS audio group labels can be bare codes ("tam") or names ("Tamil").
+        return if (cleaned.length <= 3) hsLangName(cleaned) else cleaned
+    }
+    return hsLangName(format.language.orEmpty())
+}
 
 /**
- * JioHotstar player wired to the site player page (net89's
- * `/mobile/hs/player.php`) in a WebView, the same way Prime plays through
- * `/pv/player.php`. The page's JW player is polled over a JS bridge and driven
- * from the app's own portrait / fullscreen chrome.
+ * JioHotstar player: native ExoPlayer on the title's HLS master playlist
+ * (`HsSite.sources`), with the app's own portrait / fullscreen Compose chrome.
+ *
+ * The previous build embedded the site's web player page in a WebView: on the
+ * phone the page drew its own control bar on top of ours (two players) and the
+ * <video> surface stayed black while the audio track played. Playing the HLS
+ * stream directly keeps one player, renders video through a real SurfaceView
+ * and leaves every control to the Compose chrome matched to the app.
  */
+@OptIn(UnstableApi::class)
 @Composable
 fun HotstarPlayer(
     item: HsTitle,
@@ -191,6 +201,7 @@ fun HotstarPlayer(
     onPlayEpisode: (String) -> Unit = {},
     onPlayTitle: (HsTitle, String) -> Unit = { _, _ -> },
     onExit: () -> Unit,
+    onOpenDownloads: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val activity = LocalActivity.current
@@ -208,7 +219,6 @@ fun HotstarPlayer(
             if (loaded.episodes.isNotEmpty()) sheetEpisodes = loaded.episodes
         }
     }
-    var pageUrl by remember(playId) { mutableStateOf<String?>(null) }
     var failure by remember(playId) { mutableStateOf<String?>(null) }
     var controls by remember { mutableStateOf(true) }
     var settings by remember { mutableStateOf(false) }
@@ -290,82 +300,129 @@ fun HotstarPlayer(
         onDispose { runCatching { context.unregisterReceiver(receiver) } }
     }
 
-    val handler = remember { Handler(Looper.getMainLooper()) }
-    val stateSink: (String) -> Unit = { json ->
-        runCatching {
-            val o = JSONObject(json)
-            state.position = o.optLong("pos").coerceAtLeast(0L) / 1000f
-            val d = o.optLong("dur")
-            if (d > 0L) state.duration = d / 1000f
-            state.playing = !o.optBoolean("paused", true)
-            state.ready = state.duration > 0f
-            state.curAudio = o.optInt("curAudio", -1)
-            state.curText = o.optInt("curText", -1)
-            state.curQuality = o.optInt("curQuality", -1)
-            state.audio = parseTracks(o.optJSONArray("audio"))
-            state.text = parseTracks(o.optJSONArray("text"))
-            state.quality = parseQuality(o.optJSONArray("quality"))
-        }
-    }
-
-    val webView = remember(playId) {
-        @SuppressLint("SetJavaScriptEnabled")
-        WebView(context).apply {
-            val ws = getSettings()
-            ws.javaScriptEnabled = true
-            ws.domStorageEnabled = true
-            ws.mediaPlaybackRequiresUserGesture = false
-            ws.loadWithOverviewMode = true
-            ws.useWideViewPort = true
-            ws.userAgentString = NetMirrorSession.WEB_UA
-            setBackgroundColor(android.graphics.Color.BLACK)
-            addJavascriptInterface(Bridge(handler, stateSink), "HotstarBridge")
-            webViewClient = object : WebViewClient() {
-                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                    if (url != null && url.contains("/mobile/hs/player.php")) state.ready = false
-                }
-
-                override fun onPageFinished(view: WebView, url: String) {
-                    if (url.contains("/mobile/hs/player.php")) {
-                        if (startFromBeginning) {
-                            // The site player resumes from localStorage[VideoID] on its
-                            // own `play` event; "0:0" means start==end, so it skips the seek.
-                            view.evaluateJavascript(
-                                "(function(){try{localStorage.setItem('$playId','0:0');}catch(e){}})()",
-                                null,
-                            )
-                        }
-                        view.evaluateJavascript(HIDE_SITE_UI, null)
-                        view.evaluateJavascript(POLL, null)
-                    }
-                }
-
-                override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-                    if (request.isForMainFrame) failure = "Couldn't load the player."
-                }
+    // ------------------------------------------------------------- ExoPlayer
+    // Stream the site's HLS master playlist natively: the same UA / Referer /
+    // Origin / cookie headers the downloader uses on every manifest, key and
+    // segment request.
+    val exo = remember(playId) {
+        val base = DefaultHttpDataSource.Factory()
+            .setDefaultRequestProperties(
+                mapOf(
+                    "User-Agent" to NetMirrorSession.WEB_UA,
+                    "Referer" to "https://net89.cc/",
+                    "Origin" to "https://net89.cc",
+                ),
+            )
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(20_000)
+            .setReadTimeoutMs(25_000)
+        val upstream = ResolvingDataSource.Factory(base) { spec ->
+            val cookie = CookieManager.getInstance().getCookie(spec.uri.toString())
+                ?: CookieManager.getInstance().getCookie(HsSite.ORIGIN)
+                ?: CookieManager.getInstance().getCookie(NetMirrorSession.SITE_HOME)
+            if (cookie.isNullOrBlank()) {
+                spec
+            } else {
+                spec.withAdditionalHeaders(mapOf("Cookie" to cookie))
             }
         }
+        ExoPlayer.Builder(context)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(upstream))
+            .build()
     }
 
-    DisposableEffect(webView) {
+    DisposableEffect(exo) {
+        val listener = object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
+                failure = "Couldn't play this video."
+            }
+        }
+        exo.addListener(listener)
         onDispose {
-            runCatching { webView.stopLoading() }
-            runCatching { webView.destroy() }
+            exo.removeListener(listener)
+            exo.release()
         }
     }
 
     LaunchedEffect(playId) {
-        pageUrl = null
         failure = null
         state.position = 0f
         state.duration = 0f
         state.ready = false
-        val url = HsRepo.playerUrl(playId)
-        if (url != null) {
-            pageUrl = url
-            webView.loadUrl(url, mapOf("Referer" to "https://net11.cc/home"))
-        } else {
-            failure = "Couldn't start this video."
+        state.buffering = true
+        state.playing = false
+        state.audio = emptyList()
+        state.text = emptyList()
+        state.curAudio = -1
+        state.curText = 0
+        try {
+            val sources = withContext(Dispatchers.IO) { HsSite.sources(playId) }
+            val master = sources.firstOrNull { it.label.equals("Auto", ignoreCase = true) } ?: sources.first()
+            exo.setMediaItem(
+                MediaItem.Builder()
+                    .setUri(master.url)
+                    .setMimeType(MimeTypes.APPLICATION_M3U8)
+                    .build(),
+            )
+            exo.prepare()
+            exo.playWhenReady = true
+        } catch (e: Exception) {
+            state.buffering = false
+            failure = e.message?.takeIf { it.isNotBlank() } ?: "Couldn't start this video."
+        }
+    }
+
+    // Live state + track lists folded from the player. 200 ms keeps the seek
+    // bar smooth without pushing a new Compose state every frame.
+    val audioGroups = remember { mutableStateListOf<TrackGroup>() }
+    val textGroups = remember { mutableStateListOf<TrackGroup>() }
+    LaunchedEffect(exo) {
+        while (true) {
+            state.position = exo.currentPosition.coerceAtLeast(0L) / 1000f
+            val dur = exo.duration
+            if (dur > 0L) state.duration = dur / 1000f
+            state.playing = exo.isPlaying
+            state.buffering = exo.playbackState == Player.STATE_BUFFERING
+            state.ready = state.duration > 0f || exo.playbackState == Player.STATE_READY
+            val audio = ArrayList<Track>()
+            val aGroups = ArrayList<TrackGroup>()
+            var curA = -1
+            val text = ArrayList<Track>()
+            val tGroups = ArrayList<TrackGroup>()
+            var curT = 0
+            for (group in exo.currentTracks.groups) {
+                if (group.length == 0) continue
+                val f = group.getTrackFormat(0)
+                when (group.type) {
+                    C.TRACK_TYPE_AUDIO -> {
+                        val idx = audio.size
+                        audio += Track(idx, hsTrackName(f), f.language.orEmpty())
+                        aGroups += group.mediaTrackGroup
+                        if (group.isSelected) curA = idx
+                    }
+                    C.TRACK_TYPE_TEXT -> {
+                        tGroups += group.mediaTrackGroup
+                        text += Track(tGroups.size, hsTrackName(f), f.language.orEmpty())
+                        if (group.isSelected) curT = tGroups.size
+                    }
+                }
+            }
+            val textWithOff = ArrayList<Track>(text.size + 1)
+            textWithOff += Track(0, "Off", "")
+            textWithOff += text
+            if (state.audio != audio) state.audio = audio
+            if (state.text != textWithOff) state.text = textWithOff
+            if (state.curAudio != curA) state.curAudio = curA
+            if (state.curText != curT) state.curText = curT
+            if (audioGroups != aGroups) {
+                audioGroups.clear()
+                audioGroups.addAll(aGroups)
+            }
+            if (textGroups != tGroups) {
+                textGroups.clear()
+                textGroups.addAll(tGroups)
+            }
+            delay(200)
         }
     }
 
@@ -406,43 +463,69 @@ fun HotstarPlayer(
         }
     }
 
-    fun js(code: String) {
-        runCatching { webView.evaluateJavascript("(function(){try{$code}catch(e){}})()", null) }
-    }
-
     val togglePlay: () -> Unit = {
-        js("var v=document.querySelector('video'); if(v){ if(v.paused) v.play(); else v.pause(); }")
+        if (exo.isPlaying) {
+            exo.pause()
+        } else {
+            if (exo.playbackState == Player.STATE_ENDED) exo.seekTo(0)
+            exo.play()
+        }
     }
     val scrub: (Float) -> Unit = { sec ->
-        val target = sec.coerceAtLeast(0f)
-        js("var v=document.querySelector('video'); if(v){ v.currentTime=$target; }")
+        exo.seekTo((sec.coerceAtLeast(0f) * 1000f).toLong())
     }
     val applySpeed: (Int) -> Unit = { idx ->
         speedIndex = idx
         val value = SpeedValues[idx.coerceIn(0, SpeedValues.size - 1)]
-        js("var v=document.querySelector('video'); if(v){ v.playbackRate=$value; }")
+        exo.setPlaybackSpeed(value)
     }
     val applyQuality: (Int) -> Unit = { idx ->
         quality = idx
-        val levels = state.quality
-        if (levels.isNotEmpty()) {
-            val targetHeight = when (idx) {
-                1 -> 1080
-                2 -> 720
-                3 -> 480
-                else -> Int.MAX_VALUE
+        val b = exo.trackSelectionParameters.buildUpon()
+            .clearVideoSizeConstraints()
+            .setMaxVideoBitrate(Integer.MAX_VALUE)
+        when (idx) {
+            1 -> {
+                b.setMaxVideoSize(1920, 1080)
+                b.setMaxVideoBitrate(12_000_000)
             }
-            val pick = if (idx == 0) levels.maxByOrNull { it.h } else levels.filter { it.h <= targetHeight }.maxByOrNull { it.h } ?: levels.minByOrNull { it.h }
-            if (pick != null) js("var jw=window.jwplayer&&window.jwplayer(); if(jw&&jw.setCurrentQuality){ jw.setCurrentQuality(${pick.i}); }")
+            2 -> {
+                b.setMaxVideoSize(1280, 720)
+                b.setMaxVideoBitrate(2_500_000)
+            }
+            3 -> {
+                b.setMaxVideoSize(854, 480)
+                b.setMaxVideoBitrate(1_200_000)
+            }
         }
+        exo.trackSelectionParameters = b.build()
     }
     val applyAudio: (Int) -> Unit = { idx ->
-        val track = state.audio.getOrNull(idx)
-        if (track != null) js("var jw=window.jwplayer&&window.jwplayer(); if(jw&&jw.setCurrentAudioTrack){ jw.setCurrentAudioTrack(${track.i}); }")
+        val group = audioGroups.getOrNull(idx)
+        if (group != null) {
+            val params = exo.trackSelectionParameters.buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                .addOverride(TrackSelectionOverride(group, 0))
+            exo.trackSelectionParameters = params.build()
+            state.curAudio = idx
+        }
     }
     val applyText: (Int) -> Unit = { idx ->
-        val track = state.text.getOrNull(idx)
-        if (track != null) js("var jw=window.jwplayer&&window.jwplayer(); if(jw&&jw.setCurrentCaptions){ jw.setCurrentCaptions(${track.i}); }")
+        val params = exo.trackSelectionParameters.buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+        if (idx <= 0) {
+            params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            state.curText = 0
+        } else {
+            val group = textGroups.getOrNull(idx - 1)
+            if (group != null) {
+                params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                    .addOverride(TrackSelectionOverride(group, 0))
+                state.curText = idx
+            }
+        }
+        exo.trackSelectionParameters = params.build()
     }
 
     val currentEpisode = sheetEpisodes.firstOrNull { it.id == playId }
@@ -456,16 +539,21 @@ fun HotstarPlayer(
         }
     }
 
-    // Episode-row download button in the sheet: tap starts, then pause/resume.
+    // Download state for the sheet: the play id resolving ("Starting") and the
+    // play id whose options sheet is open. Movie Download sits in the action
+    // row, series episodes carry their own button — both start straight in the
+    // default quality, as the app does, then open the Pause / Cancel / View All
+    // (or Watch Now / Delete / View All) sheet on the next tap.
     var startingDl by remember { mutableStateOf<String?>(null) }
-    fun startEpisodeDownload(ep: HsEpisode) {
-        if (startingDl != null || HsDownloads.status(ep.id) != null) return
-        startingDl = ep.id
+    var dlOptions by remember { mutableStateOf<Triple<String, String, HsEpisode?>?>(null) }
+    fun beginDownload(playId: String, episode: HsEpisode?) {
+        if (startingDl != null || HsDownloads.status(playId) != null) return
+        startingDl = playId
         scope.launch {
             HsDownloads.start(
                 item = item,
-                playId = ep.id,
-                episode = ep,
+                playId = playId,
+                episode = episode,
                 qualityIndex = HsDownloads.defaultQuality(context),
                 showTitle = sheetShow?.title?.takeIf { it.isNotBlank() } ?: item.title,
                 runtime = sheetShow?.runtime.orEmpty(),
@@ -528,8 +616,8 @@ fun HotstarPlayer(
     Box(Modifier.fillMaxSize().background(PlayerBg)) {
         Column(Modifier.fillMaxSize()) {
             // ---------------------------------------------------------- video
-            // One AndroidView slot for the WebView: the same view stays parented
-            // across portrait <-> fullscreen, so the player is never re-created.
+            // One PlayerView slot for the whole session: portrait <-> fullscreen
+            // only changes its bounds, the surface is never re-created.
             Box(videoModifier.background(Color.Black)) {
                 if (!fullscreen) {
                     AsyncImage(
@@ -540,7 +628,34 @@ fun HotstarPlayer(
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
-                AndroidView(factory = { webView }, modifier = Modifier.fillMaxSize())
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        PlayerView(ctx).apply {
+                            useController = false
+                            setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            setShutterBackgroundColor(android.graphics.Color.BLACK)
+                            subtitleView?.setApplyEmbeddedStyles(false)
+                            subtitleView?.setApplyEmbeddedFontSizes(false)
+                            subtitleView?.setStyle(
+                                CaptionStyleCompat(
+                                    android.graphics.Color.WHITE,
+                                    android.graphics.Color.TRANSPARENT,
+                                    android.graphics.Color.TRANSPARENT,
+                                    CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
+                                    android.graphics.Color.BLACK,
+                                    null,
+                                ),
+                            )
+                            subtitleView?.setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                            player = exo
+                        }
+                    },
+                    update = { view ->
+                        view.player = exo
+                    },
+                )
                 Box(
                     Modifier.fillMaxSize()
                         .pointerInput(fullscreen) {
@@ -561,6 +676,13 @@ fun HotstarPlayer(
                         }
                         .clickable { controls = !controls },
                 )
+                if (state.buffering && failure == null) {
+                    CircularProgressIndicator(
+                        color = Color.White,
+                        strokeWidth = 2.5.dp,
+                        modifier = Modifier.align(Alignment.Center).size(34.dp),
+                    )
+                }
                 failure?.let { msg ->
                     Text(
                         msg,
@@ -675,7 +797,7 @@ fun HotstarPlayer(
                                     .clickable(onClick = onExit).padding(2.dp),
                             )
                             Spacer(Modifier.weight(1f))
-                            Icon(AppIcons.Cast, "Cast", tint = Color.White, modifier = Modifier.size(26.dp))
+                            HotstarCastGlyph(Modifier.size(width = 20.dp, height = 18.dp))
                             Spacer(Modifier.width(22.dp))
                             Icon(
                                 Icons.Outlined.Settings,
@@ -765,6 +887,26 @@ fun HotstarPlayer(
                         modifier = Modifier.padding(top = 2.dp, bottom = 0.dp),
                         downloadFirst = true,
                         showDownload = !isSeriesSheet,
+                        downloadSlot = if (!isSeriesSheet) {
+                            { m ->
+                                HsDownloadAction(
+                                    playId = item.id,
+                                    starting = startingDl == item.id,
+                                    onClick = {
+                                        if (startingDl != item.id) {
+                                            if (HsDownloads.status(item.id) == null) {
+                                                beginDownload(item.id, null)
+                                            } else {
+                                                dlOptions = Triple(item.id, sheetTitle, null)
+                                            }
+                                        }
+                                    },
+                                    modifier = m,
+                                )
+                            }
+                        } else {
+                            null
+                        },
                     )
                     val synopsis = info?.desc.orEmpty()
                     if (synopsis.isNotBlank()) {
@@ -843,10 +985,8 @@ fun HotstarPlayer(
                                             val st = HsDownloads.status(ep.id)
                                             when {
                                                 startingDl == ep.id -> {}
-                                                st == null -> startEpisodeDownload(ep)
-                                                st.paused -> HsDownloads.resume(st.id)
-                                                st.completed -> {}
-                                                else -> HsDownloads.pause(st.id)
+                                                st == null -> beginDownload(ep.id, ep)
+                                                else -> dlOptions = Triple(ep.id, ep.title, ep)
                                             }
                                         },
                                     )
@@ -944,6 +1084,20 @@ fun HotstarPlayer(
                 )
             }
         }
+    }
+
+    // Download options sheet (Pause/Resume or Watch Now · Delete · View All).
+    dlOptions?.let { (pid, t, ep) ->
+        HsDownloadOptionsSheet(
+            title = t,
+            playId = pid,
+            onDismiss = { dlOptions = null },
+            onWatchNow = { if (ep != null) onPlayEpisode(ep.id) else togglePlay() },
+            onViewAll = {
+                dlOptions = null
+                onOpenDownloads()
+            },
+        )
     }
 }
 
@@ -1122,29 +1276,6 @@ private fun nativeLanguage(name: String): String = when (name.trim().lowercase()
     else -> name
 }
 
-private fun parseTracks(arr: JSONArray?): List<Track> {
-    if (arr == null) return emptyList()
-    val out = ArrayList<Track>()
-    for (i in 0 until arr.length()) {
-        val o = arr.optJSONObject(i) ?: continue
-        val index = o.optInt("i", i)
-        val name = o.optString("name").ifBlank { o.optString("label") }
-        if (name.isBlank()) continue
-        out += Track(index, name, o.optString("lang"))
-    }
-    return out
-}
-
-private fun parseQuality(arr: JSONArray?): List<QualityLevel> {
-    if (arr == null) return emptyList()
-    val out = ArrayList<QualityLevel>()
-    for (i in 0 until arr.length()) {
-        val o = arr.optJSONObject(i) ?: continue
-        out += QualityLevel(o.optInt("i", i), o.optInt("h", 0), o.optString("label"))
-    }
-    return out
-}
-
 // ------------------------------------------------------------ fullscreen player
 
 @Composable
@@ -1178,7 +1309,7 @@ private fun BoxScope.FullscreenChrome(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(20.dp),
         ) {
-            Icon(AppIcons.Cast, "Cast", tint = Color.White, modifier = Modifier.size(24.dp))
+            HotstarCastGlyph(Modifier.size(width = 18.dp, height = 16.2.dp))
             Icon(Icons.Outlined.Lock, "Lock", tint = Color.White, modifier = Modifier.size(24.dp))
             Icon(
                 Icons.Outlined.Settings,

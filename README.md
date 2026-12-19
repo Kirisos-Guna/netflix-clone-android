@@ -74,7 +74,7 @@ is bundled with the APK.
   bundled mono face for the nav labels — phone font settings cannot change glyph metrics.
 - In-app update check against this repository's GitHub releases: shows release notes and
   downloads / installs the new APK.
-- Version 1.2.4 (versionCode 9).
+- Version 1.2.5 (versionCode 10).
 
 ## Requirements
 

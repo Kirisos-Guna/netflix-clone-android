@@ -284,31 +284,98 @@ fun Top10Card(t: Title, onClick: () -> Unit) {
 
 @Composable
 fun ContinueCard(item: ContinueItem, onPlay: () -> Unit, onInfo: () -> Unit, onMore: () -> Unit = onInfo) {
-    // Phone reference measures the Continue Watching cards at 100.7 dp wide
-    // with a 6 dp rail gap (was 112 dp). Sizes inside scale down with it.
-    Column(Modifier.width(101.dp).clip(RoundedCornerShape(4.dp)).background(FxColors.Card)) {
-        Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f).clickable(onClick = onPlay)) {
+    // Traced from the real Netflix phone capture (772 px → 360 dp):
+    // 100.7 dp card, 7 dp rail gap, art 216×304 px (0.71 ratio), 5 dp corners,
+    // footer #161616: 32 dp outlined info glyph + 1 dp #616161 divider + 3-dot
+    // glyph; 4 dp rounded progress bar inset 6 dp with #979797 track.
+    Column(
+        Modifier.width(101.dp).clip(RoundedCornerShape(5.dp)).background(Color(0xFF161616)),
+    ) {
+        Box(Modifier.fillMaxWidth().aspectRatio(216f / 304f).clickable(onClick = onPlay)) {
             Poster(item.title.poster, Modifier.fillMaxSize(), 0.dp)
+            ContinuePlayOverlay(Modifier.align(Alignment.Center).size(40.dp))
+        }
+        Spacer(Modifier.height(6.dp))
+        Box(
+            Modifier.fillMaxWidth().padding(horizontal = 6.dp).height(4.dp)
+                .clip(RoundedCornerShape(50)).background(Color(0xFF979797)),
+        ) {
             Box(
-                Modifier.align(Alignment.Center).size(38.dp).clip(CircleShape)
-                    .background(Color.Black.copy(alpha = 0.55f)).border(1.5.dp, Color.White, CircleShape),
-                contentAlignment = Alignment.Center,
-            ) { Icon(AppIcons.Play, null, tint = Color.White, modifier = Modifier.size(25.dp)) }
-            Text(
-                item.label, color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Bold,
-                modifier = Modifier.align(Alignment.BottomStart).padding(5.dp),
+                Modifier.fillMaxWidth(item.progress.coerceIn(0f, 1f)).fillMaxHeight()
+                    .background(FxColors.Red),
             )
         }
-        Box(Modifier.fillMaxWidth().height(3.dp).background(Color(0xFF4D4D4D))) {
-            Box(Modifier.fillMaxWidth(item.progress).fillMaxHeight().background(FxColors.Red))
-        }
+        Spacer(Modifier.height(6.dp))
         Row(
-            Modifier.fillMaxWidth().height(30.dp).padding(horizontal = 5.dp),
+            Modifier.fillMaxWidth().padding(start = 9.3.dp).height(32.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Icon(AppIcons.Info, null, tint = Color.White, modifier = Modifier.size(24.dp).clickable(onClick = onInfo))
-            Icon(AppIcons.More, "More options", tint = Color.White, modifier = Modifier.size(24.dp).clickable(onClick = onMore))
+            Box(
+                Modifier.size(32.dp).semantics { contentDescription = "More info" }.clickable(onClick = onInfo),
+            ) { ContinueInfoGlyph() }
+            Spacer(Modifier.width(9.3.dp))
+            Box(Modifier.width(1.dp).height(24.5.dp).background(Color(0xFF616161)))
+            Box(
+                Modifier.weight(1f).fillMaxHeight()
+                    .semantics { contentDescription = "More options" }.clickable(onClick = onMore),
+                contentAlignment = Alignment.Center,
+            ) { ContinueDotsGlyph() }
+        }
+        Spacer(Modifier.height(3.7.dp))
+    }
+}
+
+/** Real Continue Watching play control: 40 dp white ring, 45% black fill, right-shifted triangle. */
+@Composable
+private fun ContinuePlayOverlay(modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val s = size.minDimension
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+        val stroke = 1.9.dp.toPx()
+        drawCircle(Color.Black.copy(alpha = 0.45f), radius = s / 2f - stroke / 2f)
+        drawCircle(Color.White, radius = s / 2f - stroke / 2f, style = Stroke(stroke))
+        val path = Path().apply {
+            moveTo(cx - 4.9.dp.toPx(), cy - 7.25.dp.toPx())
+            lineTo(cx + 8.2.dp.toPx(), cy)
+            lineTo(cx - 4.9.dp.toPx(), cy + 7.25.dp.toPx())
+            close()
+        }
+        drawPath(path, Color.White, style = androidx.compose.ui.graphics.drawscope.Fill)
+        drawPath(
+            path, Color.White,
+            style = Stroke(width = 1.2.dp.toPx(), join = androidx.compose.ui.graphics.StrokeJoin.Round),
+        )
+    }
+}
+
+/** Outlined circle "i": 2.8 dp ring, dot at 30% height, 2.8 dp stem. */
+@Composable
+private fun ContinueInfoGlyph() {
+    Canvas(Modifier.fillMaxSize()) {
+        val s = size.minDimension
+        val stroke = 2.8.dp.toPx()
+        val c = Offset(size.width / 2f, size.height / 2f)
+        drawCircle(Color.White, radius = (s - stroke) / 2f, center = c, style = Stroke(stroke))
+        val cx = size.width / 2f
+        drawCircle(Color.White, radius = 1.85.dp.toPx(), center = Offset(cx, s * 0.301f))
+        drawLine(
+            Color.White,
+            start = Offset(cx, s * 0.301f + 1.85.dp.toPx() + 2.8.dp.toPx() + 0.4.dp.toPx()),
+            end = Offset(cx, s * 0.735f - stroke / 2f),
+            strokeWidth = stroke, cap = StrokeCap.Round,
+        )
+    }
+}
+
+/** Vertical three-dot overflow: 3.7 dp dots at 8 dp pitch. */
+@Composable
+private fun ContinueDotsGlyph() {
+    Canvas(Modifier.width(4.dp).height(20.dp)) {
+        val r = 1.85.dp.toPx()
+        val cx = size.width / 2f
+        listOf(1.9.dp.toPx(), 9.75.dp.toPx(), 17.65.dp.toPx()).forEach { y ->
+            drawCircle(Color.White, radius = r, center = Offset(cx, y))
         }
     }
 }

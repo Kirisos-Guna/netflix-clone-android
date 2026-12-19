@@ -113,7 +113,7 @@ fun MyScreen(nav: Nav) {
                     modifier = Modifier.padding(horizontal = 16.dp),
                 )
             } else {
-                LazyRow(contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                LazyRow(contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                     items(cw, key = { it.title.id }) { item ->
                         ContinueCard(item, { nav.play(item.title.id) }, { nav.detail(item.title.id) }, onMore = { cwSheet = item.title })
                     }
@@ -324,7 +324,12 @@ private fun SheetRow(icon: ImageVector, label: String, tint: Color = Color.White
 private fun DownloadsCard(nav: Nav) {
     val profileId = AppState.profile.value?.id ?: Repository.profiles.firstOrNull()?.id.orEmpty()
     val items = OfflineDownloads.downloads.values.filter { download ->
-        val owner = DownloadMeta.from(download.request.data.toString(Charsets.UTF_8))?.profileId
+        val meta = DownloadMeta.from(download.request.data.toString(Charsets.UTF_8))
+        // Prime / Hotstar downloads belong to their own providers' screens.
+        if (meta?.poster?.startsWith("https://imgcdn.kim/pv/") == true ||
+            meta?.poster?.startsWith("https://imgcdn.kim/hs/") == true
+        ) return@filter false
+        val owner = meta?.profileId
         if (owner.isNullOrBlank()) profileId == Repository.profiles.firstOrNull()?.id else owner == profileId
     }.sortedByDescending { it.startTimeMs }
 
@@ -376,7 +381,7 @@ private fun DownloadsCard(nav: Nav) {
                             Text(
                                 when (download.state) {
                                     Download.STATE_COMPLETED -> meta?.resolution?.takeIf { it.isNotBlank() } ?: "Downloaded"
-                                    Download.STATE_DOWNLOADING -> "Downloading ${download.percentDownloaded.toInt().coerceAtLeast(0)}%"
+                                    Download.STATE_DOWNLOADING -> "Downloading ${OfflineDownloads.displayPercent(download).toInt().coerceAtLeast(0)}%"
                                     else -> "Queued"
                                 },
                                 color = FxColors.TextMuted,

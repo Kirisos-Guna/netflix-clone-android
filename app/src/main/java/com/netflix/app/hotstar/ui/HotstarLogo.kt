@@ -5,21 +5,27 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -67,6 +73,82 @@ private fun DrawScope.drawSpark() {
         radius = s * 0.62f,
     )
     drawPath(path, brush)
+}
+
+/**
+ * Current JioHotstar gradient brand pill, matched to the logo lockup (282 x 81 px
+ * pill): blue -> violet -> magenta fill with top/bottom vignette, cyan -> pink
+ * hairline rim (2 px), 21 px corner radius. Content on the 81 px pill: traced
+ * spark 39 x 34 px, 5 px gap, traced wordmark 140 x 24 px. Everything scales
+ * off the composable's measured height.
+ */
+@Composable
+fun JioHotstarBrandPill(modifier: Modifier = Modifier) {
+    BoxWithConstraints(modifier) {
+        val h = maxHeight
+        val r = h * (21f / 81f)
+        Canvas(Modifier.fillMaxSize()) {
+            val w = size.width
+            val hh = size.height
+            val rad = r.toPx()
+            // Fill: mid-row gradient sampled across the pill (blue -> violet -> magenta).
+            drawRoundRect(
+                brush = Brush.horizontalGradient(
+                    0f to Color(0xFF0B5098),
+                    0.14f to Color(0xFF0C56A0),
+                    0.30f to Color(0xFF2047A0),
+                    0.46f to Color(0xFF413397),
+                    0.63f to Color(0xFF5B248A),
+                    0.79f to Color(0xFF6E1A7E),
+                    0.88f to Color(0xFF761577),
+                    1f to Color(0xFF5F1660),
+                ),
+                cornerRadius = CornerRadius(rad),
+            )
+            // Darkened toward the top/bottom edges.
+            drawRoundRect(
+                brush = Brush.verticalGradient(
+                    0f to Color(0x290A0620),
+                    0.32f to Color(0x000A0620),
+                    0.62f to Color(0x000A0620),
+                    1f to Color(0x330A0620),
+                ),
+                cornerRadius = CornerRadius(rad),
+            )
+            // Border hairline: cyan-blue -> violet -> pink, 2 px at 81 px height.
+            val hair = hh * (2f / 81f)
+            drawRoundRect(
+                brush = Brush.horizontalGradient(
+                    0f to Color(0xFF1390FC),
+                    0.18f to Color(0xFF1080EA),
+                    0.42f to Color(0xFF0A68CD),
+                    0.55f to Color(0xFF1D57BC),
+                    0.67f to Color(0xFF5440A5),
+                    0.79f to Color(0xFF8C298E),
+                    0.91f to Color(0xFFC31177),
+                    1f to Color(0xFFE1056B),
+                ),
+                topLeft = Offset(hair / 2f, hair / 2f),
+                size = Size(w - hair, hh - hair),
+                cornerRadius = CornerRadius(rad - hair / 2f),
+                style = Stroke(width = hair),
+            )
+        }
+        Row(
+            Modifier.align(Alignment.Center),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            BrandShape(
+                BrandArt.StarLeft,
+                Modifier.size(width = h * 0.477f, height = h * 0.42f),
+            )
+            Spacer(Modifier.width(h * (5f / 81f)))
+            BrandShape(
+                BrandArt.WordJioHotstar,
+                Modifier.size(width = h * 1.813f, height = h * 0.296f),
+            )
+        }
+    }
 }
 
 /** Compact branded pill used as the entry point inside the Netflix app. */

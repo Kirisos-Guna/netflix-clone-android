@@ -36,7 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.netflix.app.data.AppState
 import com.netflix.app.data.Repository
-import com.netflix.app.hotstar.ui.HotstarStar
+import com.netflix.app.hotstar.ui.JioHotstarBrandPill
 import com.netflix.app.prime.ui.components.BrandMark
 import com.netflix.app.prime.ui.components.PrimeBlue
 import com.netflix.app.ui.components.ProfileAvatar
@@ -155,32 +155,8 @@ private fun AppChoiceCard(
     ) { logo() }
 }
 
-/** JioHotstar pill scaled to fit the half-width tile (same gradient rim + spark). */
+/** JioHotstar gradient brand pill scaled for the half-width tile. */
 @Composable
 private fun CompactHotstarPill() {
-    val shape = RoundedCornerShape(21.dp)
-    Row(
-        Modifier
-            .height(42.dp)
-            .background(Color(0xFF0C0A1E), shape)
-            .border(
-                width = 1.2.dp,
-                brush = Brush.linearGradient(
-                    listOf(Color(0xFF2E6BFF), Color(0xFF9B3BFF), Color(0xFFE5489B)),
-                ),
-                shape = shape,
-            )
-            .padding(horizontal = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        HotstarStar(Modifier.size(20.dp))
-        Spacer(Modifier.width(7.dp))
-        Text(
-            "JioHotstar",
-            color = Color.White,
-            fontSize = 16.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-        )
-    }
+    JioHotstarBrandPill(Modifier.width(138.dp).height(40.dp))
 }

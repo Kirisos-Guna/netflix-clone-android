@@ -189,4 +189,43 @@ object PrimeSite {
         if (h.isBlank()) throw SiteException("Player returned no link")
         h
     }
+
+    /** One HLS source from the site player's playlist (Auto / Mid HD 720p / Full HD 1080p). */
+    data class PlaySource(val label: String, val url: String)
+
+    /**
+     * The playlist the site's JW page feeds its player, resolved the same way:
+     * POST /pv/play.php -> player page attrs (time / hash / title) ->
+     * GET net89 `/pv/playlist2.php?id=&t=&tm=&h=` -> sources[].
+     */
+    suspend fun sources(playId: String): List<PlaySource> = withContext(Dispatchers.IO) {
+        val body = "id=" + java.net.URLEncoder.encode(playId, "UTF-8")
+        val json = JSONObject(call("$API/play.php", method = "POST", body = body))
+        val h = json.optString("h")
+        if (h.isBlank()) throw SiteException("Player returned no link")
+        val html = call(h, referer = HOME)
+        val time = bodyAttr(html, "data-time")
+        val hash = bodyAttr(html, "data-h")
+        val title = bodyAttr(html, "data-title")
+        val playlist = call(
+            "https://net89.cc/pv/playlist2.php?id=$playId&t=" +
+                java.net.URLEncoder.encode(title, "UTF-8") + "&tm=$time&h=$hash",
+            referer = h,
+        )
+        val arr = JSONArray(playlist)
+        val srcs = arr.optJSONObject(0)?.optJSONArray("sources") ?: JSONArray()
+        val out = ArrayList<PlaySource>()
+        for (i in 0 until srcs.length()) {
+            val o = srcs.optJSONObject(i) ?: continue
+            val file = o.optString("file")
+            if (file.isBlank()) continue
+            val url = if (file.startsWith("http")) file else "https://net89.cc$file"
+            out += PlaySource(o.optString("label").ifBlank { "Auto" }, url)
+        }
+        if (out.isEmpty()) throw SiteException("No stream for this title")
+        out
+    }
+
+    private fun bodyAttr(html: String, name: String): String =
+        Regex("$name=\"([^\"]*)\"").find(html)?.groupValues?.get(1).orEmpty()
 }

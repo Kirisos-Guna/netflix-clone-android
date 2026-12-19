@@ -73,12 +73,13 @@ fun NetflixMyListIcon(
     box: Dp = 24.dp,
 ) {
     val composition by rememberLottieComposition(LottieCompositionSpec.RawRes(R.raw.lottie_my_list_check))
+    // The Lottie keyframes carry their own easing (cubic-bezier 0.16,1,0.84,0
+    // is the Lottie tangent pair, not a CSS curve). Driving progress with that
+    // same bezier a second time froze the morph at 50% — linear time over the
+    // real 31-frame / 60 fps composition reproduces the app's motion.
     val progress by animateFloatAsState(
         targetValue = if (inList) 1f else 0f,
-        animationSpec = tween(
-            durationMillis = 500,
-            easing = CubicBezierEasing(0.16f, 1f, 0.84f, 0f),
-        ),
+        animationSpec = tween(durationMillis = 517, easing = LinearEasing),
         label = "netflixMyList",
     )
     LottieAnimation(
@@ -101,12 +102,13 @@ fun NetflixPlayPauseIcon(
     box: Dp = 62.dp,
 ) {
     val composition by rememberLottieComposition(LottieCompositionSpec.RawRes(R.raw.lottie_play_pause))
+    // Same fix as the My List icon: Lottie already eases the shape keyframes,
+    // so the outer clock is linear over 21 frames @ 60 fps (350 ms). The old
+    // (0.34,1,0.66,0) tween doubled the easing and parked the morph on the
+    // half-way down-triangle frame.
     val progress by animateFloatAsState(
         targetValue = if (isPlaying) 1f else 0f,
-        animationSpec = tween(
-            durationMillis = 333,
-            easing = CubicBezierEasing(0.34f, 1f, 0.66f, 0f),
-        ),
+        animationSpec = tween(durationMillis = 350, easing = LinearEasing),
         label = "netflixPlayPause",
     )
     LottieAnimation(

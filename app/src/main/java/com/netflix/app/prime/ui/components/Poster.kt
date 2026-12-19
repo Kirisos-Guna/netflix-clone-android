@@ -75,6 +75,7 @@ fun BannerArt(
     modifier: Modifier = Modifier,
     titleSize: TextUnit = 32.sp,
     logoHeight: Int = 78,
+    showTitle: Boolean = true,
 ) {
     Box(modifier.background(Color.Black)) {
         coil.compose.AsyncImage(
@@ -83,7 +84,7 @@ fun BannerArt(
             contentScale = ContentScale.Crop,
             modifier = Modifier.matchParentSize(),
         )
-        if (t.logo.isNotBlank()) {
+        if (showTitle && t.logo.isNotBlank()) {
             coil.compose.AsyncImage(
                 model = t.logo,
                 contentDescription = t.name,
@@ -94,7 +95,7 @@ fun BannerArt(
                     .fillMaxWidth(0.68f)
                     .height(logoHeight.dp),
             )
-        } else if (t.name.isNotBlank()) {
+        } else if (showTitle && t.name.isNotBlank()) {
             Text(
                 t.name.uppercase(), color = Color.White, fontSize = titleSize, fontWeight = FontWeight.Black,
                 lineHeight = titleSize, maxLines = 2, overflow = TextOverflow.Ellipsis,

@@ -84,8 +84,9 @@ object AppState {
     val leagues: MutableList<String>
         get() = listFor(leagueLists, profileId)
 
-    val downloads: MutableMap<String, DlState>
-        get() = mapFor(downloadMaps, profileId)
+    /** Live Prime downloads, projected from the shared Media3 download engine. */
+    val downloads: Map<String, DlState>
+        get() = PrimeDownloads.states()
 
     fun hideContinue(id: String) {
         val list = hiddenContinue
@@ -147,9 +148,10 @@ object AppState {
 
     /** Starts every episode of a season that isn't already downloaded or downloading. */
     fun downloadSeason(id: String, season: Int, episodes: Int) {
+        val existing = downloads
         for (e in 1..episodes) {
             val k = epKey(id, season, e)
-            if (!downloads.containsKey(k)) start(k)
+            if (!existing.containsKey(k)) start(k)
         }
     }
 
@@ -299,54 +301,19 @@ object AppState {
     }
 
     private fun start(key: String) {
-        // "Download quality" scales the stored size the way Prime's estimates do
-        // (Best 0.54 GB/h ... Data Saver 0.13 GB/h).
-        val factor = when (choices["Download quality"]) {
-            "Best" -> 1f
-            "Better" -> 0.56f
-            "Data Saver" -> 0.24f
-            "Always ask" -> 0.56f
-            else -> 0.43f // Good
-        }
-        val base = 300 + (key.hashCode() and 0x7fffffff) % 1500
-        val size = (base * factor).toInt()
-        downloads[key] = DlState(0f, DlStatus.Queued, size)
-        run(profileId, key, queueDelay = 900)
+        PrimeDownloads.start(key, downloadAudio[key])
     }
 
     fun pause(key: String) {
-        jobKey(profileId, key).let { jobs.remove(it)?.cancel() }
-        downloads[key]?.let { downloads[key] = it.copy(status = DlStatus.Paused) }
+        PrimeDownloads.pause(key)
     }
 
     fun resume(key: String) {
-        downloads[key]?.let { downloads[key] = it.copy(status = DlStatus.Queued) }
-        run(profileId, key, queueDelay = 500)
+        PrimeDownloads.resume(key)
     }
 
     fun delete(key: String) {
-        jobKey(profileId, key).let { jobs.remove(it)?.cancel() }
-        downloads.remove(key)
-    }
-
-    private fun jobKey(profile: String, key: String) = "$profile|$key"
-
-    private fun run(profile: String, key: String, queueDelay: Long) {
-        val jk = jobKey(profile, key)
-        jobs[jk]?.cancel()
-        jobs[jk] = scope.launch {
-            delay(queueDelay)
-            val map = mapFor(downloadMaps, profile)
-            var d = map[key] ?: return@launch
-            d = d.copy(status = DlStatus.Downloading)
-            map[key] = d
-            while (d.progress < 1f) {
-                delay(100)
-                d = d.copy(progress = (d.progress + 0.012f).coerceAtMost(1f))
-                map[key] = d
-            }
-            map[key] = d.copy(status = DlStatus.Done)
-            jobs.remove(jk)
-        }
+        downloadAudio.remove(key)
+        PrimeDownloads.cancel(key)
     }
 }

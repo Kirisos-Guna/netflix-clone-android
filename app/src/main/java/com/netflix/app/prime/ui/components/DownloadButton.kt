@@ -32,6 +32,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -113,10 +114,10 @@ fun DownloadIndicator(state: DlState?, size: Dp = 28.dp, tint: Color = Color.Whi
             label = "glyph",
         ) { l ->
             when (l) {
-                Look.Idle -> Icon(Icons.Outlined.FileDownload, "Download", tint = tint, modifier = Modifier.size(size * 0.86f))
+                Look.Idle -> PrimeDownloadGlyph(tint, Modifier.fillMaxSize())
                 Look.Queued -> Icon(Icons.Filled.Pause, "Pause", tint = tint, modifier = Modifier.size(size * 0.42f))
                 Look.Active -> Icon(Icons.Filled.Pause, "Pause", tint = tint, modifier = Modifier.size(size * 0.46f))
-                Look.Paused -> Icon(Icons.Outlined.FileDownload, "Resume", tint = tint, modifier = Modifier.size(size * 0.52f))
+                Look.Paused -> PrimeDownloadGlyph(tint, Modifier.size(size * 0.62f))
                 Look.Done -> Icon(Icons.Filled.Check, "Downloaded", tint = Color.Black, modifier = Modifier.size(size * 0.62f))
             }
         }
@@ -141,6 +142,39 @@ private fun DoneRing() {
     val pop = remember { Animatable(0.6f) }
     LaunchedEffect(Unit) { pop.animateTo(1f, spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium)) }
     Canvas(Modifier.fillMaxSize().scale(pop.value)) { drawCircle(SB.Accent) }
+}
+
+/**
+ * Prime's download mark: a 45° down-arrow sitting into an open tray bracket.
+ * Drawn to fill the whole slot so a 20-22 dp slot shows the same ~20 dp glyph
+ * as the original app's buttons and episode rows.
+ */
+@Composable
+fun PrimeDownloadGlyph(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val w = size.width
+        val h = size.height
+        val sw = w * 0.10f
+        val cap = StrokeCap.Round
+        val join = androidx.compose.ui.graphics.StrokeJoin.Round
+        val cx = w * 0.5f
+        // Arrow stem + head.
+        drawLine(tint, Offset(cx, h * 0.05f), Offset(cx, h * 0.60f), sw, cap)
+        val head = androidx.compose.ui.graphics.Path().apply {
+            moveTo(w * 0.20f, h * 0.34f)
+            lineTo(cx, h * 0.63f)
+            lineTo(w * 0.80f, h * 0.34f)
+        }
+        drawPath(head, tint, style = Stroke(sw, cap = cap, join = join))
+        // Tray: open bracket under the arrow.
+        val tray = androidx.compose.ui.graphics.Path().apply {
+            moveTo(w * 0.16f, h * 0.66f)
+            lineTo(w * 0.16f, h * 0.88f)
+            lineTo(w * 0.84f, h * 0.88f)
+            lineTo(w * 0.84f, h * 0.66f)
+        }
+        drawPath(tray, tint, style = Stroke(sw, cap = cap, join = join))
+    }
 }
 
 /** Tappable indicator for a key; [onDone] is called when tapping an already downloaded item. */

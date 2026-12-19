@@ -3,13 +3,16 @@ package com.netflix.app.hotstar.ui
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -63,6 +66,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -93,7 +97,7 @@ private val TopPlum = Color(0xFF2E1731)
 private val TopInk = Color(0xFF121116)
 private val TextDim = Color(0xFFAEB4C7)
 private val ChipStroke = Color(0xFF2A2F45)
-private val NavTint = Color(0xFF9AA3B5)
+private val NavTint = Color(0xFF8991AA)
 private val HsLanguages = listOf("All", "Hindi", "English", "Tamil", "Telugu", "Malayalam")
 private val HsGenres = listOf("All", "Romance", "Drama", "Thriller", "Horror", "Comedy")
 
@@ -204,7 +208,12 @@ fun HotstarHome(onExit: () -> Unit, onPlayOffline: (String) -> Unit = {}) {
                 }
                 settings -> SettingsScreen(onBack = { settings = false }, coming)
                 tab == 2 -> SearchTab(onOpen = open, onPlay = play, coming)
-                tab == 3 -> SpaceTab(onOpen = open, onSettings = { settings = true }, coming)
+                tab == 3 -> SpaceTab(
+                    onOpen = open,
+                    onSettings = { settings = true },
+                    onOpenDownloads = { downloadsOpen = true },
+                    coming = coming,
+                )
                 else -> HomeContent(cardWidth, heroHeight, open, playHero, { continueMenu = it }, coming)
             }
 
@@ -261,6 +270,10 @@ fun HotstarHome(onExit: () -> Unit, onPlayOffline: (String) -> Unit = {}) {
                             playing = next to nextId
                         },
                         onExit = { playing = null },
+                        onOpenDownloads = {
+                            playing = null
+                            downloadsOpen = true
+                        },
                     )
                 }
             }
@@ -338,7 +351,7 @@ private fun HomeContent(
                 contentPadding = PaddingValues(bottom = 168.dp),
             ) {
                 item {
-                    Spacer(Modifier.statusBarsPadding().height(8.dp))
+                    Spacer(Modifier.statusBarsPadding().height(2.dp))
                     BrandPills(coming)
                 }
                 item { ForYouHeader(coming) }
@@ -381,57 +394,98 @@ private fun HomeContent(
 
 @Composable
 private fun BrandPills(onClick: () -> Unit) {
+    // Traced from the real app (1080 px @ 420 dpi): 54 dp pills, 12 dp side
+    // margins, 12 dp gap, 16 dp corner radius. Wordmarks and stars are the
+    // real outlines (HotstarGlyphs.kt), not font text.
+    val shape = RoundedCornerShape(16.dp)
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        val shape = RoundedCornerShape(28.dp)
-        Row(
-            Modifier
-                .weight(1f)
-                .height(54.dp)
-                .background(Color(0xFF0D0B22), shape)
-                .border(
-                    1.4.dp,
-                    Brush.linearGradient(
-                        listOf(Color(0xFF2E6BFF), Color(0xFF9B3BFF), Color(0xFFE5489B)),
-                    ),
-                    shape,
-                )
-                .clickable(onClick = onClick)
-                .padding(horizontal = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        Box(
+            Modifier.weight(1f).height(54.dp).clip(shape).clickable(onClick = onClick),
+            contentAlignment = Alignment.Center,
         ) {
-            HotstarStar(Modifier.size(22.dp))
-            Spacer(Modifier.width(9.dp))
-            Text("JioHotstar", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+            Canvas(Modifier.matchParentSize()) {
+                val w = size.width
+                val h = size.height
+                // Fill: mid-row gradient sampled across the real pill (blue ->
+                // violet -> magenta), then darkened toward the top/bottom edges.
+                drawRect(
+                    brush = Brush.horizontalGradient(
+                        0f to Color(0xFF0B5098),
+                        0.14f to Color(0xFF0C56A0),
+                        0.30f to Color(0xFF2047A0),
+                        0.46f to Color(0xFF413397),
+                        0.63f to Color(0xFF5B248A),
+                        0.79f to Color(0xFF6E1A7E),
+                        0.88f to Color(0xFF761577),
+                        1f to Color(0xFF5F1660),
+                    ),
+                )
+                drawRect(
+                    brush = Brush.verticalGradient(
+                        0f to Color(0x290A0620),
+                        0.32f to Color(0x000A0620),
+                        0.62f to Color(0x000A0620),
+                        1f to Color(0x330A0620),
+                    ),
+                )
+                // Border hairline: cyan-blue -> violet -> pink. Inset by half the
+                // stroke so the clip does not eat the outer half of the line.
+                val hair = 1.15.dp.toPx()
+                drawRoundRect(
+                    brush = Brush.horizontalGradient(
+                        0f to Color(0xFF1390FC),
+                        0.18f to Color(0xFF1080EA),
+                        0.42f to Color(0xFF0A68CD),
+                        0.55f to Color(0xFF1D57BC),
+                        0.67f to Color(0xFF5440A5),
+                        0.79f to Color(0xFF8C298E),
+                        0.91f to Color(0xFFC31177),
+                        1f to Color(0xFFE1056B),
+                    ),
+                    topLeft = Offset(hair / 2f, hair / 2f),
+                    size = Size(w - hair, h - hair),
+                    cornerRadius = CornerRadius(16.dp.toPx() - hair / 2f),
+                    style = Stroke(width = hair),
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                BrandShape(BrandArt.StarLeft, Modifier.size(width = 28.6.dp, height = 25.2.dp))
+                Spacer(Modifier.width(0.4.dp))
+                BrandShape(BrandArt.WordJioHotstar, Modifier.size(width = 93.3.dp, height = 15.2.dp))
+            }
         }
 
-        Row(
-            Modifier
-                .weight(1f)
-                .height(54.dp)
-                .clip(shape)
-                .background(
-                    Brush.linearGradient(
-                        listOf(Color(0xFFFF4B2B), Color(0xFFFF2E63), Color(0xFFFFB021)),
+        Box(
+            Modifier.weight(1f).height(54.dp).clip(shape).clickable(onClick = onClick),
+            contentAlignment = Alignment.Center,
+        ) {
+            Canvas(Modifier.matchParentSize()) {
+                // Pink -> red -> orange -> amber -> lime, sampled across the real pill.
+                drawRect(
+                    brush = Brush.horizontalGradient(
+                        0f to Color(0xFFFE006B),
+                        0.10f to Color(0xFFFF0058),
+                        0.23f to Color(0xFFFF001B),
+                        0.33f to Color(0xFFFF1400),
+                        0.46f to Color(0xFFFF4100),
+                        0.58f to Color(0xFFFE6100),
+                        0.70f to Color(0xFFFF7D00),
+                        0.83f to Color(0xFFFD9900),
+                        0.93f to Color(0xFFFFB400),
+                        0.97f to Color(0xFFF5C300),
+                        0.985f to Color(0xFFB5DA00),
+                        1f to Color(0xFF5BF100),
                     ),
                 )
-                .clickable(onClick = onClick)
-                .padding(horizontal = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-        ) {
-            HotstarStar(Modifier.size(18.dp))
-            Spacer(Modifier.width(7.dp))
-            Text(
-                "TADKA",
-                color = Color.White,
-                fontSize = 21.sp,
-                fontWeight = FontWeight.Black,
-                fontStyle = FontStyle.Italic,
-                letterSpacing = 1.sp,
-            )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                BrandShape(BrandArt.StarRight, Modifier.size(width = 28.6.dp, height = 25.2.dp))
+                Spacer(Modifier.width(3.dp))
+                BrandShape(BrandArt.WordTadka, Modifier.size(width = 76.2.dp, height = 17.5.dp))
+            }
         }
     }
 }
@@ -444,11 +498,10 @@ private fun ForYouHeader(onClick: () -> Unit) {
     ) {
         Text("For You", color = Color.White, fontSize = 23.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.weight(1f))
-        Icon(
-            AppIcons.Cast,
-            "Cast",
+        BrandShape(
+            SoulIcons.ChromecastLine,
+            Modifier.size(width = 26.dp, height = 20.dp).clickable(onClick = onClick),
             tint = Color(0xFFD8DCE8),
-            modifier = Modifier.size(26.dp).clickable(onClick = onClick),
         )
     }
 }
@@ -880,30 +933,43 @@ private fun SwitchDivider() {
 private fun BottomBar(selected: Int, onSelect: (Int) -> Unit) {
     val profile = com.netflix.app.data.AppState.profile.value
         ?: com.netflix.app.data.Repository.profiles.firstOrNull()
+    // The bright segment of the top hairline follows the selected tab.
+    val highlight by animateFloatAsState(
+        targetValue = selected.toFloat(),
+        animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
+        label = "navHighlight",
+    )
     Box(Modifier.fillMaxWidth()) {
-        // Fade the rail behind the bar instead of cutting it at a hard edge. It
-        // overlays the content above the bar rather than taking layout height,
-        // so the floating pill sits right over the curve as on the app.
-        Box(
-            Modifier.align(Alignment.TopCenter).offset(y = (-44).dp)
-                .fillMaxWidth().height(44.dp)
-                .background(
-                    Brush.verticalGradient(
-                        0f to Color(0x000F1014),
-                        0.6f to Color(0x990F1014),
-                        1f to BgBase,
-                    ),
-                ),
-        )
         Column(Modifier.fillMaxWidth()) {
-        // The bar's top edge is a shallow arch: it starts low on the left, rises
-        // about 6 dp to a crest near 58% of the width and settles back to the same
-        // height on the right. The hairline is bright blue on the left third and
-        // fades to a dim navy stroke that still runs to the right edge.
+        // The bar's top edge is a shallow arch. The hairline's bright cyan-blue
+        // segment sits over the selected tab and slides there when the tab
+        // changes; the rest of the stroke stays a dim navy baseline.
         Box(Modifier.fillMaxWidth().height(20.dp)) {
             Canvas(Modifier.fillMaxSize()) {
                 val w = size.width
                 val h = size.height
+                // One continuous scrim: 44 dp lead above the bar plus the arch's
+                // own head, ending in solid BgBase at the arch base. Drawn outside
+                // the 20 dp box upward (composables don't clip by default) so the
+                // layout height stays the same; previously a separate 44 dp fade
+                // stopped at the box top and left the arch head transparent — the
+                // bright poster strip / seam across the bar when content scrolled
+                // behind it.
+                val lead = 44.dp.toPx()
+                drawRect(
+                    brush = Brush.verticalGradient(
+                        colorStops = arrayOf(
+                            0f to Color(0x000F1014),
+                            0.4125f to Color(0x990F1014),
+                            0.6875f to BgBase,
+                            1f to BgBase,
+                        ),
+                        startY = -lead,
+                        endY = h,
+                    ),
+                    topLeft = Offset(0f, -lead),
+                    size = Size(w, lead + h),
+                )
                 val edgeY = h - 2.dp.toPx()
                 val rise = 6.dp.toPx()
                 val ctrlY = edgeY - rise / 0.75f
@@ -918,17 +984,33 @@ private fun BottomBar(selected: Int, onSelect: (Int) -> Unit) {
                     close()
                 }
                 drawPath(fill, BgBase)
+                // Slot centres mirror the 26 dp-inset, equal-weight tab row.
+                val pad = 26.dp.toPx()
+                val slot = (w - 2f * pad) / 4f
+                val cx = pad + (highlight + 0.5f) * slot
+                val sigma = w * 0.162f
+                val steps = 24
+                val lineStops = Array(steps + 1) { i ->
+                    val f = i / steps.toFloat()
+                    val d = (f * w - cx) / sigma
+                    val a = kotlin.math.exp(-d * d).toFloat()
+                    f to lerp(Color(0xFF0F1D2C), Color(0xFF1389F0), a)
+                }
+                val glowStops = Array(steps + 1) { i ->
+                    val f = i / steps.toFloat()
+                    val d = (f * w - cx) / sigma
+                    val a = kotlin.math.exp(-d * d).toFloat()
+                    f to lerp(Color(0x000F1D2C), Color(0x1F1389F0), a)
+                }
+                // Soft halo under the bright segment, then the hairline itself.
                 drawPath(
                     path = curve,
-                    brush = Brush.horizontalGradient(
-                        0f to Color(0xFF2E7BFF),
-                        0.15f to Color(0xFF2E7BFF),
-                        0.38f to Color(0xBB2E7BFF),
-                        0.60f to Color(0x551E3A5E),
-                        1f to Color(0xFF1B3350),
-                        startX = 0f,
-                        endX = w,
-                    ),
+                    brush = Brush.horizontalGradient(colorStops = glowStops, startX = 0f, endX = w),
+                    style = Stroke(width = 5.dp.toPx(), cap = StrokeCap.Round),
+                )
+                drawPath(
+                    path = curve,
+                    brush = Brush.horizontalGradient(colorStops = lineStops, startX = 0f, endX = w),
                     style = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round),
                 )
             }
@@ -940,23 +1022,30 @@ private fun BottomBar(selected: Int, onSelect: (Int) -> Unit) {
                 .padding(start = 26.dp, end = 26.dp, top = 4.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            NavSlot(0, selected, "Home", onSelect, Modifier.weight(1f)) {
-                HotstarStar(Modifier.size(24.dp))
+            NavSlot(0, selected, "Home", onSelect, Modifier.weight(1f)) { active ->
+                BrandShape(
+                    BrandArt.StarNav,
+                    Modifier.size(width = 24.dp, height = 21.7.dp),
+                    tint = if (active) Color.White else NavTint,
+                )
             }
             NavSlot(1, selected, "Flips", onSelect, Modifier.weight(1f)) { active ->
-                FlipsIcon(Modifier.size(22.dp), if (active) Color.White else NavTint)
+                BrandShape(
+                    if (active) SoulIcons.FlipsFill else SoulIcons.FlipsLine,
+                    Modifier.size(width = 13.5.dp, height = 19.8.dp),
+                    tint = if (active) Color.White else NavTint,
+                )
             }
             NavSlot(2, selected, "Search", onSelect, Modifier.weight(1f)) { active ->
-                Icon(
-                    AppIcons.Search,
-                    "Search",
+                BrandShape(
+                    SoulIcons.HsSearchLine,
+                    Modifier.size(19.dp),
                     tint = if (active) Color.White else NavTint,
-                    modifier = Modifier.size(26.dp),
                 )
             }
             NavSlot(3, selected, "My Space", onSelect, Modifier.weight(1f)) {
                 if (profile != null) {
-                    com.netflix.app.ui.components.ProfileAvatar(profile, 26.dp, corner = 13.dp)
+                    com.netflix.app.ui.components.ProfileAvatar(profile, 23.dp, corner = 11.5.dp)
                 } else {
                     Icon(Icons.Outlined.Person, "My Space", tint = NavTint, modifier = Modifier.size(24.dp))
                 }
@@ -976,50 +1065,43 @@ private fun NavSlot(
     icon: @Composable (Boolean) -> Unit,
 ) {
     val active = selected == index
-    Column(
-        modifier.clickable { onSelect(index) },
-        horizontalAlignment = Alignment.CenterHorizontally,
+    // Fixed-height slot so the four icons share one baseline; the selected
+    // icon rides slightly higher with its label tucked underneath, as on the app.
+    Box(
+        modifier.clickable { onSelect(index) }.height(50.dp),
     ) {
-        Box(Modifier.height(30.dp), contentAlignment = Alignment.Center) {
+        Box(
+            Modifier.align(Alignment.TopCenter).fillMaxWidth().height(30.dp)
+                .offset(y = if (active) (-2.5).dp else 3.4.dp),
+            contentAlignment = Alignment.Center,
+        ) {
             if (active) {
+                // Soft blue halo behind the selected icon, as on the real tabs.
                 Box(
-                    Modifier.size(48.dp).background(
-                        Brush.radialGradient(listOf(Color(0x552E7BFF), Color(0x002E7BFF))),
+                    Modifier.offset(y = 2.dp).size(width = 66.dp, height = 46.dp).background(
+                        Brush.radialGradient(
+                            colorStops = arrayOf(
+                                0f to Color(0xFF213A54),
+                                0.42f to Color(0xFF1B3046),
+                                0.70f to Color(0xFF131D2A),
+                                1f to Color(0x000F1014),
+                            ),
+                        ),
                     ),
                 )
             }
             icon(active)
         }
         if (active) {
-            Spacer(Modifier.height(2.dp))
-            Text(label, color = Color.White, fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
+            Text(
+                label,
+                color = Color.White,
+                fontSize = 11.sp,
+                lineHeight = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.align(Alignment.TopCenter).offset(y = 28.5.dp),
+            )
         }
-    }
-}
-
-/** Hotstar's Flips mark: a rounded card with a play glyph and two speed lines. */
-@Composable
-private fun FlipsIcon(modifier: Modifier, tint: Color) {
-    Canvas(modifier) {
-        val w = size.width
-        val h = size.height
-        val stroke = w * 0.085f
-        drawRoundRect(
-            color = tint,
-            topLeft = Offset(w * 0.06f, h * 0.02f),
-            size = Size(w * 0.88f, h * 0.62f),
-            cornerRadius = CornerRadius(w * 0.2f, w * 0.2f),
-            style = Stroke(stroke),
-        )
-        val play = Path().apply {
-            moveTo(w * 0.41f, h * 0.18f)
-            lineTo(w * 0.63f, h * 0.33f)
-            lineTo(w * 0.41f, h * 0.48f)
-            close()
-        }
-        drawPath(play, tint)
-        drawLine(tint, Offset(w * 0.30f, h * 0.78f), Offset(w * 0.70f, h * 0.78f), stroke, StrokeCap.Round)
-        drawLine(tint, Offset(w * 0.38f, h * 0.92f), Offset(w * 0.62f, h * 0.92f), stroke, StrokeCap.Round)
     }
 }
 

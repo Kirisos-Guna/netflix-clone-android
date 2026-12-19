@@ -90,6 +90,15 @@ fun HomeScreen(onOpen: (String) -> Unit, onPlay: (String) -> Unit, onRestart: (S
                 kind = if (pr.season > 0) Kind.Series else t.kind,
             )
         }
+    // Hydrate metadata for saved resume ids that are only stubs in the rail
+    // cache (no name/maturity/kind): the Continue sheet opens instantly filled.
+    LaunchedEffect(resumeRail.map { it.id }) {
+        resumeRail.forEach { t ->
+            if (t.name.isBlank() || t.maturity.isBlank()) {
+                PrimeRepo.details(t.id)
+            }
+        }
+    }
     val shownRails = buildList {
         if (resumeRail.isNotEmpty()) add(Rail("Continue watching", RailStyle.Continue, resumeRail))
         addAll(rails)

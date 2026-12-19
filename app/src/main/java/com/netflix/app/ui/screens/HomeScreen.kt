@@ -31,6 +31,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -157,12 +158,19 @@ private fun HomeScreenBody(nav: Nav, filter: TitleType? = null, genre: String? =
     val feedRows = Repository.rows.filter { it.style != RowStyle.CONTINUE }
     val needsSignIn = feedRows.isEmpty() && !Repository.loading.value
 
-    val topScrolled by remember {
-        derivedStateOf { listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 40 }
-    }
+    // Real Netflix top-bar scrim, measured on the phone's Netflix app at 120 fps:
+    // a uniform black overlay over the status bar + 47.5 dp header whose opacity
+    // is driven purely by content displacement (it freezes while the finger holds
+    // still). Direction matters with ~75 dp hysteresis: scrolling down alpha =
+    // (D-73)/196 dp, scrolling up alpha = D/186 dp (at the same D=165 dp the
+    // measured opacity was 0.48 down vs 0.89 up); full black at ~270 dp down /
+    // ~186 dp up; transparent at the top.
+    val density = LocalDensity.current.density
+    var topBarScrim by remember { mutableFloatStateOf(0f) }
     var chipsVisible by remember { mutableStateOf(true) }
     var lastIndex by remember { mutableIntStateOf(0) }
     var lastOffset by remember { mutableIntStateOf(0) }
+    var lastDispDp by remember { mutableFloatStateOf(0f) }
     LaunchedEffect(listState) {
         snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }.collect { (i, o) ->
             val down = i > lastIndex || (i == lastIndex && o > lastOffset + 8)
@@ -170,6 +178,14 @@ private fun HomeScreenBody(nav: Nav, filter: TitleType? = null, genre: String? =
             if (down) chipsVisible = false else if (up || (i == 0 && o == 0)) chipsVisible = true
             lastIndex = i
             lastOffset = o
+            val dispDp = if (i > 0) 4000f else o / density
+            val prevD = lastDispDp
+            lastDispDp = dispDp
+            topBarScrim = when {
+                dispDp > prevD -> ((dispDp - 73f) / 196f).coerceIn(0f, 1f)
+                dispDp < prevD -> (dispDp / 186f).coerceIn(0f, 1f)
+                else -> topBarScrim
+            }
         }
     }
 
@@ -279,7 +295,7 @@ private fun HomeScreenBody(nav: Nav, filter: TitleType? = null, genre: String? =
             if (!needsSignIn) TopBar(
                 filter = filter, genre = genre, onBack = onBack, nav = nav,
                 chipsVisible = chipsVisible, onCategories = { showCategories = true },
-                scrolled = topScrolled,
+                scrimAlpha = topBarScrim,
             )
         } else {
             LazyColumn(
@@ -299,9 +315,10 @@ private fun HomeScreenBody(nav: Nav, filter: TitleType? = null, genre: String? =
                             val cw = AppState.continueWatching()
                             if (cw.isNotEmpty()) {
                                 SectionHeader("Continue Watching for\n${activeProfile.name}")
+                                Spacer(Modifier.height(5.dp))
                                 LazyRow(
                                     contentPadding = PaddingValues(horizontal = 12.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
                                 ) {
                                     items(cw, key = { it.title.id }) { item ->
                                         ContinueCard(item, { nav.play(item.title.id) }, { nav.detail(item.title.id) }, onMore = { cwSheet = item.title })
@@ -333,7 +350,7 @@ private fun HomeScreenBody(nav: Nav, filter: TitleType? = null, genre: String? =
             TopBar(
                 filter = filter, genre = genre, onBack = onBack, nav = nav,
                 chipsVisible = chipsVisible, onCategories = { showCategories = true },
-                scrolled = topScrolled,
+                scrimAlpha = topBarScrim,
             )
         }
     }
@@ -412,18 +429,22 @@ private fun TopBar(
     nav: Nav,
     chipsVisible: Boolean,
     onCategories: () -> Unit,
-    scrolled: Boolean = false,
+    scrimAlpha: Float = 0f,
 ) {
-    // Transparent at the top so the backdrop's top-right glow shows behind
-    // the logo, title and icons; turns solid black once the list scrolls.
-    Column(
-        Modifier.fillMaxWidth().background(if (scrolled) Color.Black else Color.Transparent)
-            .statusBarsPadding(),
-    ) {
-        Row(
-            Modifier.fillMaxWidth().height(44.dp).padding(start = 17.dp, end = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
+    // Real Netflix header: status bar + 44 dp header + 3.5 dp tail = 47.5 dp of
+    // bar under a 34.3 dp status inset (measured 81.7 dp solid black bottom edge
+    // on the phone). Only this band carries the scroll-driven black scrim; the
+    // chips row below stays on the transparent backdrop.
+    Column(Modifier.fillMaxWidth()) {
+        Column(
+            Modifier.fillMaxWidth()
+                .background(Color.Black.copy(alpha = scrimAlpha))
+                .statusBarsPadding(),
         ) {
+            Row(
+                Modifier.fillMaxWidth().height(44.dp).padding(start = 17.dp, end = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
             if (onBack != null) {
                 Icon(
                     AppIcons.Back, "Back", tint = Color.White,
@@ -444,11 +465,13 @@ private fun TopBar(
                 Spacer(Modifier.width(14.dp))
                 Text("Home", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
             }
-            Icon(AppIcons.NfCast, "Cast", tint = Color.White, modifier = Modifier.size(24.dp))
-            Spacer(Modifier.width(22.dp))
-            Icon(AppIcons.NfDownload, "Downloads", tint = Color.White, modifier = Modifier.size(24.dp).clickable { nav.downloads() })
-            Spacer(Modifier.width(20.dp))
-            Icon(AppIcons.NfBell, "Notifications", tint = Color.White, modifier = Modifier.size(24.dp))
+                Icon(AppIcons.NfCast, "Cast", tint = Color.White, modifier = Modifier.size(24.dp))
+                Spacer(Modifier.width(22.dp))
+                Icon(AppIcons.NfDownload, "Downloads", tint = Color.White, modifier = Modifier.size(24.dp).clickable { nav.downloads() })
+                Spacer(Modifier.width(20.dp))
+                Icon(AppIcons.NfBell, "Notifications", tint = Color.White, modifier = Modifier.size(24.dp))
+            }
+            Spacer(Modifier.height(3.5.dp))
         }
         AnimatedVisibility(chipsVisible, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
             Row(
@@ -511,6 +534,8 @@ private fun HeroCard(t: Title, nav: Nav) {
         Modifier.padding(horizontal = 20.dp).fillMaxWidth().aspectRatio(0.6695f)
             .shadow(16.dp, RoundedCornerShape(12.dp))
             .clip(RoundedCornerShape(12.dp))
+            // Real Netflix hero wears a 1 dp white-33% hairline outline over the art.
+            .border(1.dp, Color.White.copy(alpha = 0.33f), RoundedCornerShape(12.dp))
             .clickable { nav.detail(t.id) },
     ) {
         Poster(t.poster, Modifier.fillMaxSize(), 0.dp)

@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.HelpOutline
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.CircularProgressIndicator
@@ -367,12 +368,20 @@ private fun SearchChips() {
 // ---------------------------------------------------------------- my space page
 
 @Composable
-fun SpaceTab(onOpen: (HsTitle) -> Unit, onSettings: () -> Unit, coming: () -> Unit) {
+fun SpaceTab(
+    onOpen: (HsTitle) -> Unit,
+    onSettings: () -> Unit,
+    onOpenDownloads: () -> Unit,
+    coming: () -> Unit,
+) {
     val profile = com.netflix.app.data.AppState.profile.value
         ?: com.netflix.app.data.Repository.profiles.firstOrNull()
     // This profile's own rows (the stores partition by the selected profile).
     val watchIds = HsRepo.watchlist
     val continueEntries = ContinueStore.entries
+    val downloadRows = HsDownloads.rows()
+    // One shelf tile per title (movies and shows), in download order.
+    val downloadTitles = downloadRows.distinctBy { it.titleId }
     Box(Modifier.fillMaxSize().background(ScreenBg)) {
         Box(
             Modifier.fillMaxWidth().height(320.dp).background(
@@ -482,6 +491,51 @@ fun SpaceTab(onOpen: (HsTitle) -> Unit, onSettings: () -> Unit, coming: () -> Un
                         }
                         Spacer(Modifier.height(6.dp))
                         Text("Add", color = Color.White, fontSize = 12.sp)
+                    }
+                }
+            }
+            if (downloadTitles.isNotEmpty()) {
+                item {
+                    // The app's My Space shelf: "Downloads >" header and a horizontal
+                    // row of 16:9 tiles for everything on this device.
+                    Row(
+                        Modifier.fillMaxWidth().clickable(onClick = onOpenDownloads)
+                            .padding(start = 16.dp, end = 16.dp, top = 22.dp, bottom = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "Downloads",
+                            color = Color.White,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Icon(
+                            AppIcons.ChevronRight,
+                            "Open downloads",
+                            tint = Color(0xFFC3C8D4),
+                            modifier = Modifier.size(24.dp),
+                        )
+                    }
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        items(downloadTitles, key = { it.titleId }) { row ->
+                            Box(
+                                Modifier.width(200.dp).aspectRatio(16f / 9f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color(0xFF15161A))
+                                    .clickable(onClick = onOpenDownloads),
+                            ) {
+                                AsyncImage(
+                                    model = row.poster,
+                                    contentDescription = row.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -595,9 +649,10 @@ fun SpaceTab(onOpen: (HsTitle) -> Unit, onSettings: () -> Unit, coming: () -> Un
 fun SettingsScreen(onBack: () -> Unit, coming: () -> Unit) {
     val context = LocalContext.current
     var downloadsOpen by remember { mutableStateOf(false) }
-    var wifiOnly by remember { mutableStateOf(true) }
+    var wifiOnly by remember { mutableStateOf(false) }
     var defaultQuality by remember { mutableIntStateOf(HsDownloads.defaultQuality(context)) }
     var qualityPicker by remember { mutableStateOf(false) }
+    var deleteAllConfirm by remember { mutableStateOf(false) }
     LazyColumn(Modifier.fillMaxSize().background(ScreenBg), contentPadding = PaddingValues(bottom = 168.dp)) {
         item {
             Spacer(Modifier.statusBarsPadding().height(8.dp))
@@ -687,6 +742,28 @@ fun SettingsScreen(onBack: () -> Unit, coming: () -> Unit) {
                     )
                 }
             }
+            item { SettingDivider() }
+            item {
+                Row(
+                    Modifier.fillMaxWidth().clickable { deleteAllConfirm = true }
+                        .padding(horizontal = 20.dp, vertical = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "Delete all Downloads",
+                        color = Color.White,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(
+                        Icons.Filled.KeyboardArrowRight,
+                        null,
+                        tint = Color(0xFFC9CCD6),
+                        modifier = Modifier.size(26.dp),
+                    )
+                }
+            }
         }
         item { SettingDivider() }
         item { SettingRow(Icons.Filled.Translate, "App Language", "English", chevron = true, coming) }
@@ -724,10 +801,30 @@ fun SettingsScreen(onBack: () -> Unit, coming: () -> Unit) {
     }
 
     if (qualityPicker) {
+        // The app's sheet: full title, Full HD 1080p / HD 720p / Low 480p rows
+        // with a blue tick on the active one and the plan caveat underneath.
         HsBottomDialog(onDismiss = { qualityPicker = false }) {
-            Text("Default Download Video Quality", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Default Download video quality for this device",
+                    color = Color.White,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    lineHeight = 25.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Icon(
+                    AppIcons.Close,
+                    "Close",
+                    tint = Color(0xFFC3C8D4),
+                    modifier = Modifier.size(24.dp).clip(CircleShape).clickable { qualityPicker = false }.padding(2.dp),
+                )
+            }
+            Spacer(Modifier.height(14.dp))
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0xFF262932)))
             Spacer(Modifier.height(10.dp))
             HsDownloads.qualities.forEachIndexed { i, q ->
+                val active = i == defaultQuality
                 Row(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable {
                         defaultQuality = i
@@ -736,15 +833,69 @@ fun SettingsScreen(onBack: () -> Unit, coming: () -> Unit) {
                     }.padding(vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(Modifier.size(22.dp), contentAlignment = Alignment.Center) {
-                        if (i == defaultQuality) {
-                            Icon(AppIcons.Check, null, tint = Color.White, modifier = Modifier.size(20.dp))
+                    Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
+                        if (active) {
+                            Icon(AppIcons.Check, null, tint = Color(0xFF2E9BFF), modifier = Modifier.size(20.dp))
                         }
                     }
                     Spacer(Modifier.width(12.dp))
-                    Text(q.label, color = Color.White, fontSize = 16.sp)
+                    Text(
+                        q.label,
+                        color = if (active) Color.White else Color(0xFFA7ACB8),
+                        fontSize = 17.sp,
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        q.resolution,
+                        color = if (active) Color.White else Color(0xFFA7ACB8),
+                        fontSize = 15.sp,
+                    )
                 }
             }
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.Top) {
+                Icon(Icons.Outlined.Info, null, tint = Color(0xFF9AA0AC), modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "Videos may be downloaded in a lower quality depending on your plan, availability for content and device configuration. Learn more.",
+                    color = Color(0xFF9AA0AC),
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+    }
+
+    if (deleteAllConfirm) {
+        HsBottomDialog(onDismiss = { deleteAllConfirm = false }) {
+            Text("Delete all Downloads?", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "This removes every downloaded title on this device for this profile.",
+                color = Color(0xFF9AA0AC),
+                fontSize = 14.sp,
+            )
+            Spacer(Modifier.height(12.dp))
+            Text(
+                "Delete All",
+                color = Color(0xFFFF5A5A),
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable {
+                    HsDownloads.rows().forEach { r -> HsDownloads.cancel(r.requestId) }
+                    deleteAllConfirm = false
+                }.padding(vertical = 12.dp),
+            )
+            Text(
+                "Cancel",
+                color = Color.White,
+                fontSize = 16.sp,
+                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable {
+                    deleteAllConfirm = false
+                }.padding(vertical = 12.dp),
+            )
             Spacer(Modifier.height(6.dp))
         }
     }
@@ -810,10 +961,10 @@ fun DetailScreen(
     var episodes by remember(item.id) { mutableStateOf(show?.episodes.orEmpty()) }
     var seasonIndex by remember(item.id) { mutableIntStateOf(0) }
     var seasonLoading by remember(item.id) { mutableStateOf(false) }
-    // Download state for this page: the play id being resolved ("Starting"),
-    // the movie waiting on Select Quality, and the play id whose options sheet is up.
+    // Download state for this page: the play id being resolved ("Starting") and
+    // the play id whose options sheet is up. Tapping Download starts straight
+    // away in the default quality from Help & Settings, as the real app does.
     var starting by remember(item.id) { mutableStateOf<String?>(null) }
-    var qualityTarget by remember(item.id) { mutableStateOf<Pair<String, HsEpisode?>?>(null) }
     var optionsTarget by remember(item.id) { mutableStateOf<Pair<String, String>?>(null) }
 
     LaunchedEffect(item.id) {
@@ -1052,8 +1203,11 @@ fun DetailScreen(
                                 starting = starting == pid,
                                 onClick = {
                                     if (starting != pid) {
-                                        if (HsDownloads.status(pid) == null) qualityTarget = pid to null
-                                        else optionsTarget = pid to title
+                                        if (HsDownloads.status(pid) == null) {
+                                            beginDownload(pid, null, HsDownloads.defaultQuality(context))
+                                        } else {
+                                            optionsTarget = pid to title
+                                        }
                                     }
                                 },
                                 modifier = m,
@@ -1145,23 +1299,13 @@ fun DetailScreen(
             Text("Ask", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
         }
 
-        // Select Quality (header download) and the download options sheet, over everything.
-        qualityTarget?.let { (pid, ep) ->
-            HsQualitySheet(
-                initial = HsDownloads.defaultQuality(context),
-                onDismiss = { qualityTarget = null },
-                onStart = { qi, makeDefault ->
-                    if (makeDefault) HsDownloads.setDefaultQuality(context, qi)
-                    qualityTarget = null
-                    beginDownload(pid, ep, qi)
-                },
-            )
-        }
+        // The download options sheet (Pause/Resume or Watch Now · Delete · View All).
         optionsTarget?.let { (pid, t) ->
             HsDownloadOptionsSheet(
                 title = t,
                 playId = pid,
                 onDismiss = { optionsTarget = null },
+                onWatchNow = { onPlay(pid) },
                 onViewAll = {
                     optionsTarget = null
                     onOpenDownloads()

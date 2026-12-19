@@ -61,6 +61,26 @@ object OfflineDownloads {
     /** Live Download records keyed by request id, for Compose. */
     val downloads = mutableStateMapOf<String, Download>()
 
+    /**
+     * Percent floor preserved across pause -> resume. Media3 resets a resumed
+     * request's percentDownloaded to 0 until the first segment lands and the
+     * index writer persists the next 5 s tick; holding the old percent keeps
+     * the ring at, say, 46% instead of flashing back to "Starting".
+     */
+    private val resumeFloor = HashMap<String, Float>()
+
+    /** Percent to show for [download]: the persisted value, floored across resume. */
+    fun displayPercent(download: Download): Float {
+        val id = download.request.id
+        val raw = download.percentDownloaded
+        val floor = resumeFloor[id] ?: return raw
+        if (raw >= floor || download.state == Download.STATE_COMPLETED || download.state == Download.STATE_FAILED) {
+            resumeFloor.remove(id)
+            return raw
+        }
+        return floor
+    }
+
     fun init(context: Context) {
         if (initialized) return
         synchronized(this) {
@@ -71,17 +91,27 @@ object OfflineDownloads {
             val db = StandaloneDatabaseProvider(appContext)
             cache = SimpleCache(File(appContext.filesDir, CACHE_DIR), NoOpCacheEvictor(), db)
 
-            val base = DefaultHttpDataSource.Factory()
+            // OkHttp handles the segment fan-out: shared connection pool, keep-alive,
+            // HTTP/2 where the CDN offers it, and a large per-host concurrency budget.
+            // (Android's HttpURLConnection underneath DefaultHttpDataSource throttles
+            // parallel segment fetches per host.)
+            val http = okhttp3.OkHttpClient.Builder()
+                .connectTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+                .writeTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+                .retryOnConnectionFailure(true)
+                .connectionPool(okhttp3.ConnectionPool(64, 5, java.util.concurrent.TimeUnit.MINUTES))
+                .dispatcher(okhttp3.Dispatcher().apply { maxRequests = 64; maxRequestsPerHost = 32 })
+                .build()
+            val base = androidx.media3.datasource.okhttp.OkHttpDataSource.Factory(http)
                 .setDefaultRequestProperties(
                     mapOf(
                         "User-Agent" to NetMirrorSession.WEB_UA,
                         "Referer" to NetMirrorApi.REFERER,
                         "Origin" to "https://net52.cc",
+                        "Accept-Encoding" to "identity",
                     ),
                 )
-                .setAllowCrossProtocolRedirects(true)
-                .setConnectTimeoutMs(20_000)
-                .setReadTimeoutMs(20_000)
 
             // Cookies belong to the URL being fetched, not the process, so resolve
             // them on every DataSpec instead of freezing one header at startup.
@@ -94,18 +124,26 @@ object OfflineDownloads {
                     put("User-Agent", NetMirrorSession.WEB_UA)
                     put("Referer", NetMirrorApi.REFERER)
                     put("Origin", "https://net52.cc")
+                    put("Accept-Encoding", "identity")
                     if (!cookie.isNullOrBlank()) put("Cookie", cookie)
                 }
                 spec.withAdditionalHeaders(headers)
             }
 
+            // Media3's SegmentDownloader fans every HLS segment out to the executor:
+            // the old 2-thread pool was capping the whole app at two segment
+            // connections at a time. 16 workers lets one title pull many segments
+            // (and a season batch pull several episodes) in parallel.
             manager = DownloadManager(
                 appContext,
                 db,
                 cache,
                 upstream,
-                Executors.newFixedThreadPool(2),
+                Executors.newFixedThreadPool(16),
             )
+            // Media3 defaults to 3 concurrent downloads; lift it so season batches
+            // and multiple queued titles all run at once.
+            manager.maxParallelDownloads = 10
             // Media3's default requirements can include charging/idle; a download
             // tapped by the operator should begin now over whatever network exists.
             manager.requirements = androidx.media3.exoplayer.scheduler.Requirements(
@@ -126,7 +164,11 @@ object OfflineDownloads {
         }
     }
 
-    /** Re-reads the persisted index. Safe to call from the UI thread. */
+    /**
+     * Re-reads the persisted index and pushes only the fields the UIs bind to,
+     * so state callbacks and the 500 ms progress poll don't churn Compose state
+     * when nothing moved. Safe to call from the UI thread.
+     */
     fun refresh() {
         if (!initialized) return
         val next = LinkedHashMap<String, Download>()
@@ -138,38 +180,55 @@ object OfflineDownloads {
                 }
             }
         }
-        downloads.clear()
-        downloads.putAll(next)
+        var changed = downloads.size != next.size
+        if (!changed) {
+            for ((id, d) in next) {
+                val prev = downloads[id]
+                if (prev == null || prev.state != d.state || prev.percentDownloaded != d.percentDownloaded ||
+                    prev.bytesDownloaded != d.bytesDownloaded || prev.stopReason != d.stopReason ||
+                    prev.failureReason != d.failureReason
+                ) {
+                    changed = true
+                    break
+                }
+            }
+        }
+        if (changed) {
+            downloads.clear()
+            downloads.putAll(next)
+        }
+        syncKeepAlive()
+    }
+
+    @Volatile
+    private var keepAlive = false
+
+    /**
+     * Runs the foreground dataSync service + partial wake lock only while a
+     * download is actually active, so screen-off/Doze network throttling does
+     * not drop segment speed to ~1 MB/s.
+     */
+    private fun syncKeepAlive() {
+        val active = downloads.values.any {
+            it.state == Download.STATE_DOWNLOADING || it.state == Download.STATE_QUEUED
+        }
+        if (active == keepAlive) return
+        keepAlive = active
+        runCatching {
+            val i = android.content.Intent(appContext, DownloadKeepAliveService::class.java)
+            if (active) androidx.core.content.ContextCompat.startForegroundService(appContext, i)
+            else appContext.stopService(i)
+        }
     }
 
     /**
-     * Folds the manager's live in-memory rows (real-time percentDownloaded)
-     * over the persisted index rows, so progress UIs tick smoothly between
-     * state-change callbacks. Cheap to call on a timer.
+     * Live progress poll. Media3 only refreshes DownloadManager.currentDownloads
+     * on state changes; the index writer (InternalHandler.updateProgress) is what
+     * persists percentDownloaded every 5 s, so the persisted index is the only
+     * public source that moves between callbacks. Re-reading it here is what
+     * makes the ring and "N% Done" tick. Cheap to call on a timer.
      */
-    @OptIn(UnstableApi::class)
-    fun refreshLive() {
-        if (!initialized) return
-        runCatching {
-            val live = manager.currentDownloads
-            if (live.isEmpty()) return
-            var changed = false
-            val next = LinkedHashMap(downloads)
-            live.forEach { d ->
-                val prev = next[d.request.id]
-                if (prev == null || prev.percentDownloaded != d.percentDownloaded || prev.state != d.state ||
-                    prev.bytesDownloaded != d.bytesDownloaded || prev.stopReason != d.stopReason
-                ) {
-                    next[d.request.id] = d
-                    changed = true
-                }
-            }
-            if (changed) {
-                downloads.clear()
-                downloads.putAll(next)
-            }
-        }
-    }
+    fun refreshLive() = refresh()
 
     fun get(id: String): Download? = downloads[id]
 
@@ -326,6 +385,8 @@ object OfflineDownloads {
         downloads.values.toList().forEach { d ->
             val meta = DownloadMeta.from(d.request.data.toString(Charsets.UTF_8)) ?: return@forEach
             if (owner != null && !meta.profileId.isNullOrBlank() && meta.profileId != owner) return@forEach
+            val floor = displayPercent(d)
+            if (floor > 0f) resumeFloor[d.request.id] = floor
             if (d.stopReason == PAUSE_REASON) manager.addDownload(d.request)
         }
         refresh()
@@ -342,6 +403,8 @@ object OfflineDownloads {
     fun resume(id: String) {
         if (!initialized) return
         val d = downloads[id] ?: return
+        val floor = displayPercent(d)
+        if (floor > 0f) resumeFloor[id] = floor
         manager.addDownload(d.request)
         refresh()
     }
@@ -359,10 +422,10 @@ object OfflineDownloads {
                     (owner == null || meta.profileId == owner || meta.profileId.isNullOrBlank())
             }
             .maxWithOrNull(
-                compareBy<Download>({ it.state == Download.STATE_COMPLETED }, { it.percentDownloaded }),
+                compareBy<Download>({ it.state == Download.STATE_COMPLETED }, { displayPercent(it) }),
             )
             ?: return null
-        val pct = d.percentDownloaded
+        val pct = displayPercent(d)
         val paused = d.stopReason == PAUSE_REASON
         return PlayDownloadStatus(
             id = d.request.id,
@@ -379,6 +442,7 @@ object OfflineDownloads {
 
     fun delete(id: String) {
         if (!initialized) return
+        resumeFloor.remove(id)
         manager.removeDownload(id)
         refresh()
     }

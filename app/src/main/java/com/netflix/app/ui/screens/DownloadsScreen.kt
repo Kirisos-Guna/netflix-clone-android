@@ -124,7 +124,7 @@ private fun isSeriesMeta(meta: DownloadMeta): Boolean =
     meta.episode.isNotBlank() || meta.episodeTitle.isNotBlank()
 
 private fun DlEntry.percent(): Int =
-    if (download.percentDownloaded >= 0f) download.percentDownloaded.toInt().coerceIn(0, 100) else 0
+    OfflineDownloads.displayPercent(download).toInt().coerceIn(0, 100)
 
 private fun DlEntry.isCompleted(): Boolean = download.state == Download.STATE_COMPLETED
 
@@ -152,6 +152,11 @@ private fun formatSize(bytes: Long): String {
 private fun buildGroups(downloads: Collection<Download>, profileId: String): List<DlGroup> {
     val entries = downloads.mapNotNull { d ->
         val meta = DownloadMeta.from(d.request.data.toString(Charsets.UTF_8)) ?: return@mapNotNull null
+        // Prime and Hotstar rows carry their own provider CDN posters; keep
+        // them out of the Netflix downloads list.
+        if (meta.poster.startsWith("https://imgcdn.kim/pv/") || meta.poster.startsWith("https://imgcdn.kim/hs/")) {
+            return@mapNotNull null
+        }
         val owner = meta.profileId
         val mine = if (owner.isNullOrBlank()) {
             profileId == Repository.profiles.firstOrNull()?.id.orEmpty()

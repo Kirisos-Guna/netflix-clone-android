@@ -100,19 +100,20 @@ fun IncludedTag(modifier: Modifier = Modifier, size: Int = 15) {
     }
 }
 
-/** Badge + green rank line, e.g. [NEW MOVIE] #4 in India. */
+/** Badge + green rank line, e.g. [TOP DRAMA] #8 in drama TV shows. */
 @Composable
 fun BadgeRankRow(t: Title, modifier: Modifier = Modifier) {
     if (t.tag == null && t.rank == null) return
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
         if (t.tag != null) {
             Text(
-                t.tag, color = Color.Black, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold,
-                modifier = Modifier.clip(RoundedCornerShape(4.dp)).background(Color.White).padding(horizontal = 6.dp, vertical = 1.dp),
+                t.tag, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold,
+                modifier = Modifier.clip(RoundedCornerShape(3.dp)).background(Color(0xFF33373D))
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
             )
-            Spacer(Modifier.width(10.dp))
+            Spacer(Modifier.width(8.dp))
         }
-        if (t.rank != null) Text(t.rank, color = SB.Accent, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+        if (t.rank != null) Text(t.rank, color = Color(0xFF27AD78), fontSize = 14.sp, fontWeight = FontWeight.Bold)
     }
 }
 

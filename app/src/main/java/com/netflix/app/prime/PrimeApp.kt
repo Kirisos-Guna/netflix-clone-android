@@ -30,8 +30,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -49,6 +51,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.netflix.app.prime.data.AppState
 import com.netflix.app.prime.data.DlStatus
+import com.netflix.app.prime.data.PrimeDownloads
 import com.netflix.app.prime.ui.components.BrandMark
 import com.netflix.app.prime.ui.details.DetailsScreen
 import com.netflix.app.prime.ui.home.HomeScreen
@@ -71,6 +74,14 @@ private val tabRoutes = listOf("home", "browse", "mystuff", "downloads", "search
 @Composable
 fun PrimeShell(onExit: () -> Unit) {
     val nav = rememberNavController()
+    val ctx = LocalContext.current
+    LaunchedEffect(Unit) {
+        PrimeDownloads.attach(ctx)
+        while (true) {
+            kotlinx.coroutines.delay(500)
+            com.netflix.app.data.OfflineDownloads.refreshLive()
+        }
+    }
     val entry by nav.currentBackStackEntryAsState()
     val route = entry?.destination?.route
     androidx.activity.compose.BackHandler(enabled = route == "home") { onExit() }

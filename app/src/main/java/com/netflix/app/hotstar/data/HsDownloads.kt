@@ -51,22 +51,25 @@ object HsDownloads {
     private const val KEY_QUALITY = "quality"
 
     /**
-     * Quality choices the Select Quality sheet offers. HD takes the site's full
-     * master playlist (Auto) and lets the track selector pick the best variant
-     * the title carries up to 1080p (NetMirror's Hotstar streams top out at
-     * 720p today; a 1080p rendition is taken whenever one is served).
+     * Quality choices under Help & Settings -> Default Download Video Quality:
+     * "Full HD  1080p", "HD  720p" (the app's default) and "Low  480p". Full HD
+     * and HD take the site's Auto master playlist and cap the track selector;
+     * Low prefers the site's own Low HD 480p source and falls back to the
+     * master capped at 480p.
      */
-    data class Quality(val label: String, val sourceLabel: String, val height: Int)
+    data class Quality(val label: String, val resolution: String, val sourceLabel: String, val height: Int) {
+        val fullLabel: String get() = "$label $resolution"
+    }
 
     val qualities = listOf(
-        Quality("HD (1080p)", "Auto", 1080),
-        Quality("SD (480p)", "Low HD", 480),
-        Quality("Auto", "Auto", 720),
+        Quality("Full HD", "1080p", "Auto", 1080),
+        Quality("HD", "720p", "Auto", 720),
+        Quality("Low", "480p", "Low HD", 480),
     )
 
     fun defaultQuality(context: Context): Int =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getInt(KEY_QUALITY, 0).coerceIn(0, qualities.size - 1)
+            .getInt(KEY_QUALITY, 1).coerceIn(0, qualities.size - 1)
 
     fun setDefaultQuality(context: Context, index: Int) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -109,7 +112,7 @@ object HsDownloads {
                 episodeMeta = meta.episodeMeta,
                 poster = meta.poster,
                 resolution = meta.resolution,
-                percent = if (completed) 100 else d.percentDownloaded.toInt().coerceIn(0, 100),
+                percent = if (completed) 100 else OfflineDownloads.displayPercent(d).toInt().coerceIn(0, 100),
                 paused = paused,
                 completed = completed,
                 running = !completed && !paused,
@@ -138,20 +141,15 @@ object HsDownloads {
             runCatching {
                 val sources = HsSite.sources(playId)
                 if (sources.isEmpty()) throw HsSite.SiteException("No stream for this title")
+                val master = sources.firstOrNull { it.label.equals("Auto", ignoreCase = true) } ?: sources.first()
                 val lowHd = sources.firstOrNull { it.label.equals("Low HD", ignoreCase = true) }
                 when {
-                    // SD with its own 480p source: take it, capped at 480p.
+                    // Low with its own 480p source: take it, capped at 480p.
                     quality.sourceLabel == "Low HD" && lowHd != null -> lowHd to 480
-                    // SD where the title lists no 480p source: Auto master, lowest cap it satisfies.
-                    quality.sourceLabel == "Low HD" ->
-                        (sources.firstOrNull { it.label.equals("Auto", ignoreCase = true) } ?: sources.first()) to 720
-                    // HD / Auto: the master playlist; the selector picks the best variant up to the cap.
-                    else -> {
-                        val src = sources.firstOrNull { it.label.equals(quality.sourceLabel, ignoreCase = true) }
-                            ?: sources.firstOrNull { it.label.contains(quality.sourceLabel, ignoreCase = true) }
-                            ?: sources.first()
-                        src to quality.height
-                    }
+                    // Low where the title lists no 480p source: Auto master, lowest cap it satisfies.
+                    quality.sourceLabel == "Low HD" -> master to 480
+                    // Full HD / HD: the master playlist; the selector picks the best variant up to the cap.
+                    else -> master to quality.height
                 }
             }
         }
@@ -171,7 +169,7 @@ object HsDownloads {
             subtitle = "Off",
             audioLanguage = "",
             textLanguage = "",
-            resolution = quality.label,
+            resolution = quality.fullLabel,
             profileId = profileId(),
             episodeTitle = episode?.title.orEmpty(),
             episodeMeta = if (episode != null) {
