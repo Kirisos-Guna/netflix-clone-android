@@ -49,6 +49,7 @@ import com.netflix.app.prime.data.AppState
 import com.netflix.app.prime.data.Catalog
 import com.netflix.app.prime.data.PrimeRepo
 import com.netflix.app.prime.data.DlStatus
+import com.netflix.app.prime.data.PrimeDownloads
 import com.netflix.app.prime.ui.components.DownloadIndicator
 import com.netflix.app.prime.ui.components.LandscapeCard
 import com.netflix.app.prime.ui.components.PosterArt
@@ -82,6 +83,16 @@ fun DownloadsScreen(onPlay: (String, Int, Int) -> Unit, onBrowse: () -> Unit) {
                 val s = parts.getOrNull(1)?.toInt() ?: 0
                 val e = parts.getOrNull(2)?.toInt() ?: 0
                 val ep = if (s > 0) t.seasons.getOrNull(s - 1)?.episodes?.getOrNull(e - 1) else null
+                // Offline the rail cache is empty, so the row label falls back to
+                // the title / episode strings stored inside the download request.
+                val dlMeta = remember(key, d.status) { PrimeDownloads.metaForKey(key) }
+                val rowTitle = dlMeta?.title?.takeIf { it.isNotBlank() } ?: t.name
+                val epLabel = dlMeta?.let { m ->
+                    listOfNotNull(
+                        m.episode.takeIf { it.isNotBlank() },
+                        m.episodeTitle.takeIf { it.isNotBlank() },
+                    ).joinToString(" · ").takeIf { it.isNotBlank() }
+                } ?: ep?.let { "S$s E$e · ${it.title}" }
                 var menu by remember { mutableStateOf(false) }
                 val anim by animateFloatAsState(d.progress, label = "p")
                 Row(
@@ -106,8 +117,8 @@ fun DownloadsScreen(onPlay: (String, Int, Int) -> Unit, onBrowse: () -> Unit) {
                     }
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
-                        Text(t.name, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (ep != null) Text("S$s E$e · ${ep.title}", color = SB.TextDim, fontSize = 12.sp, maxLines = 1)
+                        Text(rowTitle, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (epLabel != null) Text(epLabel, color = SB.TextDim, fontSize = 12.sp, maxLines = 1)
                         Text(
                             dlDetail(d),
                             color = if (d.status == DlStatus.Downloading) SB.Accent else SB.TextDim,

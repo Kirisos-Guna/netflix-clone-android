@@ -127,6 +127,24 @@ object PrimeDownloads {
         }
     }
 
+    /**
+     * Request id of a completed download for this title / episode, or null.
+     * The player uses it to play the cached copy (works with no network).
+     */
+    fun completedRequestId(titleId: String, season: Int, episode: Int): String? {
+        val key = if (season > 0 && episode > 0) AppState.epKey(titleId, season, episode) else titleId
+        val d = downloadFor(key) ?: return null
+        return if (d.state == Download.STATE_COMPLETED) d.request.id else null
+    }
+
+    /** Download metadata stored in a row's request, for offline labels/player. */
+    fun metaForRequest(requestId: String): DownloadMeta? =
+        OfflineDownloads.get(requestId)?.let { DownloadMeta.from(it.request.data.toString(Charsets.UTF_8)) }
+
+    /** Download metadata for a Prime UI key (id or id:S:E). */
+    fun metaForKey(key: String): DownloadMeta? =
+        downloadFor(key)?.let { DownloadMeta.from(it.request.data.toString(Charsets.UTF_8)) }
+
     fun start(key: String, extraLanguage: String?) {
         if (starting.contains(key) || downloadFor(key) != null) return
         starting.add(key)

@@ -107,7 +107,9 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
+import com.netflix.app.data.DownloadMeta
 import com.netflix.app.data.NetMirrorSession
+import com.netflix.app.data.OfflineDownloads
 import com.netflix.app.hotstar.data.ContinueStore
 import com.netflix.app.hotstar.data.HsDownloads
 import com.netflix.app.hotstar.data.HsEpisode
@@ -202,9 +204,22 @@ fun HotstarPlayer(
     onPlayTitle: (HsTitle, String) -> Unit = { _, _ -> },
     onExit: () -> Unit,
     onOpenDownloads: () -> Unit = {},
+    offlineRequestId: String? = null,
 ) {
     val context = LocalContext.current
     val activity = LocalActivity.current
+    val offline = offlineRequestId != null
+    val offlineDownload = remember(offlineRequestId) {
+        offlineRequestId?.let { id ->
+            OfflineDownloads.get(id) ?: run {
+                OfflineDownloads.refresh()
+                OfflineDownloads.get(id)
+            }
+        }
+    }
+    val offlineMeta = remember(offlineDownload) {
+        offlineDownload?.let { DownloadMeta.from(it.request.data.toString(Charsets.UTF_8)) }
+    }
     val state = remember { SitePlayerState() }
     val scope = rememberCoroutineScope()
     // The in-player sheet's data: episodes for a series, plus the post.php
@@ -213,6 +228,7 @@ fun HotstarPlayer(
     var sheetShow by remember(item.id) { mutableStateOf(HsRepo.cached(item.id)) }
     LaunchedEffect(episodes) { if (episodes.isNotEmpty()) sheetEpisodes = episodes }
     LaunchedEffect(item.id) {
+        if (offline) return@LaunchedEffect
         val loaded = HsRepo.detail(item.id)
         if (loaded != null) {
             sheetShow = loaded
@@ -225,6 +241,15 @@ fun HotstarPlayer(
     var fullscreen by remember { mutableStateOf(false) }
     var quality by remember { mutableIntStateOf(0) }
     var speedIndex by remember { mutableIntStateOf(2) }
+    // Double-tap ±10 s pulse shown on the tapped side (0 none, -1 back, +1 forward).
+    var seekPulse by remember { mutableIntStateOf(0) }
+    var seekPulseTick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(seekPulseTick) {
+        if (seekPulseTick > 0) {
+            delay(650)
+            seekPulse = 0
+        }
+    }
 
     // Brightness / volume: the same two edge sliders as the app. Brightness
     // starts from the system level; the volume slider is a transient overlay
@@ -304,7 +329,13 @@ fun HotstarPlayer(
     // Stream the site's HLS master playlist natively: the same UA / Referer /
     // Origin / cookie headers the downloader uses on every manifest, key and
     // segment request.
-    val exo = remember(playId) {
+    val exo = remember(playId, offlineRequestId) {
+        if (offline) {
+            // Offline playback: the downloaded copy sits in the shared Media3
+            // cache; mediaSource(request) points every segment at cached keys,
+            // so nothing touches the network.
+            ExoPlayer.Builder(context).build()
+        } else {
         val base = DefaultHttpDataSource.Factory()
             .setDefaultRequestProperties(
                 mapOf(
@@ -329,6 +360,7 @@ fun HotstarPlayer(
         ExoPlayer.Builder(context)
             .setMediaSourceFactory(DefaultMediaSourceFactory(upstream))
             .build()
+        }
     }
 
     DisposableEffect(exo) {
@@ -344,7 +376,7 @@ fun HotstarPlayer(
         }
     }
 
-    LaunchedEffect(playId) {
+    LaunchedEffect(playId, offlineRequestId) {
         failure = null
         state.position = 0f
         state.duration = 0f
@@ -355,6 +387,29 @@ fun HotstarPlayer(
         state.text = emptyList()
         state.curAudio = -1
         state.curText = 0
+        if (offline) {
+            val d = offlineDownload
+            if (d == null) {
+                state.buffering = false
+                failure = "This download is no longer on this device."
+                return@LaunchedEffect
+            }
+            exo.setMediaSource(OfflineDownloads.mediaSource(d.request))
+            val params = exo.trackSelectionParameters.buildUpon()
+            val m = offlineMeta
+            if (m != null && !m.subtitle.isNullOrBlank() && !m.subtitle.equals("Off", true)) {
+                val lang = m.textLanguage.takeIf { it.isNotBlank() }
+                if (lang != null) params.setPreferredTextLanguage(lang)
+                else params.setSelectUndeterminedTextLanguage(true)
+                params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            } else {
+                params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            }
+            exo.trackSelectionParameters = params.build()
+            exo.prepare()
+            exo.playWhenReady = true
+            return@LaunchedEffect
+        }
         try {
             val sources = withContext(Dispatchers.IO) { HsSite.sources(playId) }
             val master = sources.firstOrNull { it.label.equals("Auto", ignoreCase = true) } ?: sources.first()
@@ -584,12 +639,13 @@ fun HotstarPlayer(
         val dur = state.duration
         if (dur > 0f) {
             val ep = sheetEpisodes.firstOrNull { it.id == playId }
+            val tag = if (ep == null) Regex("S(\\d+)\\s*E(\\d+)").find(offlineMeta?.episode.orEmpty()) else null
             ContinueStore.record(
                 itemId = item.id,
                 title = sheetShow?.title?.takeIf { it.isNotBlank() } ?: item.title,
                 playId = playId,
-                season = ep?.season ?: 0,
-                episode = ep?.number ?: 0,
+                season = ep?.season ?: tag?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0,
+                episode = ep?.number ?: tag?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0,
                 date = ep?.date.orEmpty(),
                 position = state.position,
                 duration = dur,
@@ -674,8 +730,32 @@ fun HotstarPlayer(
                                 }
                             }
                         }
-                        .clickable { controls = !controls },
+                        .pointerInput(fullscreen) {
+                            detectTapGestures(
+                                onTap = { controls = !controls },
+                                onDoubleTap = { off ->
+                                    // Double tap left half = -10 s, right half = +10 s,
+                                    // the original player's seek gesture.
+                                    val forward = off.x >= size.width / 2f
+                                    if (state.duration > 0f) {
+                                        scrub((state.position + if (forward) 10f else -10f).coerceIn(0f, state.duration))
+                                    }
+                                    seekPulse = if (forward) 1 else -1
+                                    seekPulseTick++
+                                },
+                            )
+                        },
                 )
+                if (seekPulse != 0) {
+                    Box(
+                        Modifier.align(if (seekPulse < 0) Alignment.CenterStart else Alignment.CenterEnd)
+                            .padding(horizontal = if (fullscreen) 110.dp else 26.dp)
+                            .size(64.dp).clip(CircleShape).background(Color(0x66000000)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        SkipChevrons(left = seekPulse < 0, modifier = Modifier.size(36.dp), onClick = {})
+                    }
+                }
                 if (state.buffering && failure == null) {
                     CircularProgressIndicator(
                         color = Color.White,
@@ -853,8 +933,19 @@ fun HotstarPlayer(
             // fade out, the info + episode list under it never leaves the screen.
             if (!fullscreen) {
                 val info = sheetShow
-                val sheetTitle = info?.title?.takeIf { it.isNotBlank() } ?: item.title
-                val sheetMeta = info?.let { s ->
+                val sheetTitle = if (offline) {
+                    offlineMeta?.title?.takeIf { it.isNotBlank() } ?: item.title.ifBlank { "Downloaded" }
+                } else {
+                    info?.title?.takeIf { it.isNotBlank() } ?: item.title
+                }
+                val sheetMeta = if (offline) {
+                    val om = offlineMeta
+                    listOfNotNull(
+                        om?.episode?.takeIf { it.isNotBlank() },
+                        om?.resolution?.takeIf { it.isNotBlank() }?.let { "Downloaded · $it" },
+                        om?.audio?.takeIf { it.isNotBlank() && it != "Default" },
+                    ).joinToString(" · ").ifBlank { "Downloaded" }
+                } else info?.let { s ->
                     listOfNotNull(
                         s.year.takeIf { it > 0 }?.toString(),
                         s.ua.takeIf { it.isNotBlank() },
@@ -866,7 +957,7 @@ fun HotstarPlayer(
                         },
                     ).joinToString(" · ")
                 }.orEmpty().ifBlank { currentEpisode?.meta ?: item.meta.ifBlank { "Episode 1" } }
-                val related = info?.suggest.orEmpty()
+                val related = if (offline) emptyList() else info?.suggest.orEmpty()
                 Column(
                     Modifier.fillMaxSize().clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
                         .background(Color(0xFF15171C))
@@ -880,14 +971,14 @@ fun HotstarPlayer(
                     // Title actions, same row as the title page: movies carry
                     // Download, series only Watchlist / Share / Rate (episode
                     // rows in the sheet keep their own download buttons).
-                    val isSeriesSheet = sheetShow?.isSeries ?: sheetEpisodes.isNotEmpty()
+                    val isSeriesSheet = if (offline) false else sheetShow?.isSeries ?: sheetEpisodes.isNotEmpty()
                     TitleActions(
                         id = item.id,
                         coming = { Toast.makeText(context, "Coming soon.", Toast.LENGTH_SHORT).show() },
                         modifier = Modifier.padding(top = 2.dp, bottom = 0.dp),
                         downloadFirst = true,
-                        showDownload = !isSeriesSheet,
-                        downloadSlot = if (!isSeriesSheet) {
+                        showDownload = if (offline) false else !isSeriesSheet,
+                        downloadSlot = if (!offline && !isSeriesSheet) {
                             { m ->
                                 HsDownloadAction(
                                     playId = item.id,
@@ -1352,16 +1443,10 @@ private fun BoxScope.FullscreenChrome(
                 Text(formatTime(if (duration > 0f) duration else position), color = Color.White, fontSize = 14.sp)
             }
             Spacer(Modifier.height(16.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    Modifier.size(22.dp).clip(CircleShape)
-                        .border(1.5.dp, Color.White, CircleShape),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(AppIcons.Play, null, tint = Color.White, modifier = Modifier.size(12.dp))
-                }
-                Spacer(Modifier.width(8.dp))
-                Text("Watch Next", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            Row(
+                Modifier.fillMaxWidth().padding(bottom = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Spacer(Modifier.weight(1f))
                 Icon(Icons.Filled.Speed, null, tint = Color.White, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(8.dp))
@@ -1372,24 +1457,6 @@ private fun BoxScope.FullscreenChrome(
                 Icon(Icons.Outlined.FavoriteBorder, null, tint = Color.White, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(8.dp))
                 Text("Rate", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-            }
-            Spacer(Modifier.height(14.dp))
-            Row(
-                Modifier.fillMaxWidth().padding(bottom = 14.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                HsRepo.rows.firstOrNull()?.items?.take(5)?.forEach { next ->
-                    Box(
-                        Modifier.weight(1f).aspectRatio(16f / 9f).clip(RoundedCornerShape(6.dp)),
-                    ) {
-                        AsyncImage(
-                            next.wide(),
-                            next.title,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    }
-                }
             }
         }
     

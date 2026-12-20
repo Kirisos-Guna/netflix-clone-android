@@ -67,6 +67,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -89,9 +90,21 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.C
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
+import com.netflix.app.data.DownloadMeta
 import com.netflix.app.data.NetMirrorSession
+import com.netflix.app.data.OfflineDownloads
 import com.netflix.app.prime.data.AppState
 import com.netflix.app.prime.data.Kind
+import com.netflix.app.prime.data.PrimeDownloads
 import com.netflix.app.prime.data.PrimeRepo
 import com.netflix.app.prime.ui.components.findActivity
 import com.netflix.app.prime.ui.components.formatTime
@@ -189,6 +202,7 @@ private const val POLL = """
 
 private fun videoJs(body: String) = "var v=document.querySelector('video');if(v){$body}"
 
+@OptIn(UnstableApi::class)
 @Composable
 fun PrimeWebPlayer(titleId: String, startSeason: Int, startEpisode: Int, onBack: () -> Unit) {
     val context = LocalContext.current
@@ -199,9 +213,33 @@ fun PrimeWebPlayer(titleId: String, startSeason: Int, startEpisode: Int, onBack:
     var season by remember { mutableIntStateOf(startSeason) }
     var episode by remember { mutableIntStateOf(startEpisode) }
 
+    // A completed download for this exact title / episode plays from the shared
+    // Media3 cache with the same Prime chrome — no site page, no network. Works
+    // offline and online alike; the download's stored metadata drives the
+    // header/episode labels when the rail cache is empty.
+    val offlineReq = remember(titleId, season, episode) {
+        PrimeDownloads.completedRequestId(titleId, season, episode)
+    }
+    val offline = offlineReq != null
+    val offlineDownload = remember(offlineReq) {
+        offlineReq?.let { id ->
+            OfflineDownloads.get(id) ?: run {
+                OfflineDownloads.refresh()
+                OfflineDownloads.get(id)
+            }
+        }
+    }
+    val offlineMeta = remember(offlineDownload) {
+        offlineDownload?.let { DownloadMeta.from(it.request.data.toString(Charsets.UTF_8)) }
+    }
+
     // A rail card carries only an id, so the player resolves the full record
     // first: series need the episode id, not the series id, to open on net52.
-    LaunchedEffect(titleId) {
+    LaunchedEffect(titleId, offline) {
+        if (offline) {
+            loaded = true
+            return@LaunchedEffect
+        }
         PrimeRepo.details(titleId)?.let { full ->
             title = full
             if (full.kind == Kind.Series && full.seasons.isNotEmpty()) {
@@ -216,9 +254,21 @@ fun PrimeWebPlayer(titleId: String, startSeason: Int, startEpisode: Int, onBack:
     val episodeObj = if (title.kind == Kind.Series && season > 0) {
         title.seasons.firstOrNull { it.number == season }?.episodes?.firstOrNull { it.number == episode }
     } else null
-    val hasNext = title.kind == Kind.Series && title.seasons
+    val hasNext = !offline && title.kind == Kind.Series && title.seasons
         .firstOrNull { it.number == season }?.episodes?.any { it.number > episode } == true
-    val playId = remember(title, season, episode) { PrimeRepo.playId(title, season, episode) }
+    val headerTitle = if (offline) {
+        offlineMeta?.title?.takeIf { it.isNotBlank() } ?: title.name.ifBlank { "Prime" }
+    } else title.name
+    val headerEpisode = if (offline) {
+        listOfNotNull(
+            offlineMeta?.episode?.takeIf { it.isNotBlank() },
+            offlineMeta?.episodeTitle?.takeIf { it.isNotBlank() },
+        ).joinToString(" · ").takeIf { it.isNotBlank() }
+    } else episodeObj?.let { "S${it.season} E${it.number} · ${it.title}" }
+    val playId = remember(title, season, episode, offlineReq) {
+        if (offline) offlineMeta?.playId?.takeIf { it.isNotBlank() } ?: titleId
+        else PrimeRepo.playId(title, season, episode)
+    }
 
     val state = remember { VideoState() }
     var webView by remember { mutableStateOf<WebView?>(null) }
@@ -235,6 +285,139 @@ fun PrimeWebPlayer(titleId: String, startSeason: Int, startEpisode: Int, onBack:
     var scrub by remember { mutableStateOf<Float?>(null) }
     var poke by remember { mutableIntStateOf(0) }
 
+    // ---------------------------------------------------- offline ExoPlayer
+    val offlineExo = remember(offlineReq) {
+        if (offlineReq != null) ExoPlayer.Builder(context).build() else null
+    }
+    val audioGroups = remember { mutableStateListOf<TrackGroup>() }
+    val textGroups = remember { mutableStateListOf<TrackGroup>() }
+    DisposableEffect(offlineExo) {
+        val exo = offlineExo
+        val listener = object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
+                failure = "Couldn't play this download."
+            }
+        }
+        exo?.addListener(listener)
+        onDispose {
+            exo?.removeListener(listener)
+            exo?.release()
+        }
+    }
+    LaunchedEffect(offlineExo) {
+        val exo = offlineExo ?: return@LaunchedEffect
+        while (true) {
+            state.position = exo.currentPosition.coerceAtLeast(0L)
+            val dur = exo.duration
+            if (dur > 0L) state.duration = dur
+            state.playing = exo.isPlaying
+            state.ready = state.duration > 0L || exo.playbackState == Player.STATE_READY
+            val audio = ArrayList<Track>()
+            val aGroups = ArrayList<TrackGroup>()
+            var curA = -1
+            val text = ArrayList<Track>()
+            text += Track(0, "Off", "")
+            val tGroups = ArrayList<TrackGroup>()
+            var curT = -1
+            for (group in exo.currentTracks.groups) {
+                if (group.length == 0) continue
+                val f = group.getTrackFormat(0)
+                when (group.type) {
+                    C.TRACK_TYPE_AUDIO -> {
+                        val idx = audio.size
+                        audio += Track(idx, f.label ?: f.language ?: "Audio ${idx + 1}", f.language.orEmpty())
+                        aGroups += group.mediaTrackGroup
+                        if (group.isSelected) curA = idx
+                    }
+                    C.TRACK_TYPE_TEXT -> {
+                        val idx = tGroups.size + 1
+                        tGroups += group.mediaTrackGroup
+                        text += Track(idx, f.label ?: f.language ?: "Subtitles $idx", f.language.orEmpty())
+                        if (group.isSelected) curT = idx
+                    }
+                }
+            }
+            if (state.audio != audio) state.audio = audio
+            if (state.text != text) state.text = text
+            if (state.curAudio != curA) state.curAudio = curA
+            if (state.curText != curT) state.curText = curT
+            if (audioGroups != aGroups) {
+                audioGroups.clear()
+                audioGroups.addAll(aGroups)
+            }
+            if (textGroups != tGroups) {
+                textGroups.clear()
+                textGroups.addAll(tGroups)
+            }
+            delay(200)
+        }
+    }
+
+    fun seekToMs(ms: Long) {
+        val target = ms.coerceAtLeast(0L)
+        if (offlineExo != null) {
+            offlineExo.seekTo(target)
+        } else {
+            webView?.js(videoJs("v.currentTime=${target / 1000.0};"))
+            state.position = target
+        }
+    }
+    fun seekRel(ms: Long) {
+        val exo = offlineExo
+        if (exo != null) {
+            val target = (exo.currentPosition + ms).coerceAtLeast(0L)
+            exo.seekTo(if (exo.duration > 0L) target.coerceAtMost(exo.duration) else target)
+        } else {
+            webView?.js(videoJs("v.currentTime=Math.max(0,v.currentTime+${ms / 1000.0});"))
+        }
+    }
+    fun togglePlay() {
+        val exo = offlineExo
+        if (exo != null) {
+            if (exo.isPlaying) exo.pause() else exo.play()
+        } else {
+            val wv = webView
+            if (state.playing) wv?.js(videoJs("v.pause();")) else wv?.js(videoJs("v.play();"))
+        }
+    }
+    fun setRate(r: Float) {
+        val exo = offlineExo
+        if (exo != null) exo.setPlaybackSpeed(r) else webView?.js(videoJs("v.playbackRate=$r;"))
+    }
+    fun selectAudio(idx: Int) {
+        val exo = offlineExo
+        if (exo != null) {
+            val group = audioGroups.getOrNull(idx) ?: return
+            val p = exo.trackSelectionParameters.buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                .addOverride(TrackSelectionOverride(group, 0))
+            exo.trackSelectionParameters = p.build()
+            state.curAudio = idx
+        } else {
+            webView?.js("try{window.jwplayer().setCurrentAudioTrack($idx)}catch(e){}")
+            state.curAudio = idx
+        }
+    }
+    fun selectText(idx: Int) {
+        val exo = offlineExo
+        if (exo != null) {
+            val p = exo.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            if (idx <= 0) {
+                p.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                state.curText = -1
+            } else {
+                val group = textGroups.getOrNull(idx - 1) ?: return
+                p.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).addOverride(TrackSelectionOverride(group, 0))
+                state.curText = idx
+            }
+            exo.trackSelectionParameters = p.build()
+        } else {
+            webView?.js("try{window.jwplayer().setCurrentCaptions($idx)}catch(e){}")
+            state.curText = idx
+        }
+    }
+
     LaunchedEffect(playId, retry, loaded) {
         if (!loaded) return@LaunchedEffect
         pageUrl = null
@@ -243,6 +426,28 @@ fun PrimeWebPlayer(titleId: String, startSeason: Int, startEpisode: Int, onBack:
         state.duration = 0L
         state.playing = false
         state.ready = false
+        if (offline) {
+            val exo = offlineExo ?: return@LaunchedEffect
+            val d = offlineDownload
+            if (d == null) {
+                failure = "This download is no longer on this device."
+                return@LaunchedEffect
+            }
+            exo.setMediaSource(OfflineDownloads.mediaSource(d.request))
+            val params = exo.trackSelectionParameters.buildUpon()
+            val m = offlineMeta
+            if (m != null && !m.subtitle.isNullOrBlank() && !m.subtitle.equals("Off", true)) {
+                val lang = m.textLanguage.takeIf { it.isNotBlank() }
+                if (lang != null) params.setPreferredTextLanguage(lang) else params.setSelectUndeterminedTextLanguage(true)
+                params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            } else {
+                params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            }
+            exo.trackSelectionParameters = params.build()
+            exo.prepare()
+            exo.playWhenReady = true
+            return@LaunchedEffect
+        }
         // The activity recreates when the player forces landscape; that cancels
         // this effect. Let the cancellation through so the new composition mints
         // again instead of painting a bogus error.
@@ -357,14 +562,36 @@ fun PrimeWebPlayer(titleId: String, startSeason: Int, startEpisode: Int, onBack:
     val landscape = LocalConfiguration.current.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
-        val url = pageUrl
-        if (url != null) {
-            key(playId) {
-                SitePlayer(url, state, Modifier.fillMaxSize()) { wv -> webView = wv }
+        if (offline) {
+            val exo = offlineExo
+            if (exo != null) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        PlayerView(ctx).apply {
+                            player = exo
+                            useController = false
+                            setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            setShutterBackgroundColor(android.graphics.Color.BLACK)
+                        }
+                    },
+                    update = { it.player = exo },
+                )
             }
-        }
-        if (url == null && failure == null) {
-            CircularProgressIndicator(color = SB.Accent, modifier = Modifier.align(Alignment.Center).size(54.dp))
+            if (state.duration <= 0L && failure == null) {
+                CircularProgressIndicator(color = SB.Accent, modifier = Modifier.align(Alignment.Center).size(54.dp))
+            }
+        } else {
+            val url = pageUrl
+            if (url != null) {
+                key(playId) {
+                    SitePlayer(url, state, Modifier.fillMaxSize()) { wv -> webView = wv }
+                }
+            }
+            if (url == null && failure == null) {
+                CircularProgressIndicator(color = SB.Accent, modifier = Modifier.align(Alignment.Center).size(54.dp))
+            }
         }
 
         // Tap layer
@@ -400,12 +627,12 @@ fun PrimeWebPlayer(titleId: String, startSeason: Int, startEpisode: Int, onBack:
                     Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
-                            title.name.uppercase().ifBlank { "Prime" }, color = Color.White,
+                            headerTitle.uppercase().ifBlank { "Prime" }, color = Color.White,
                             fontSize = if (landscape) 20.sp else 18.sp, fontWeight = FontWeight.Black, maxLines = 1,
                         )
-                        if (episodeObj != null) {
+                        if (headerEpisode != null) {
                             Text(
-                                "S${episodeObj.season} E${episodeObj.number} · ${episodeObj.title}",
+                                headerEpisode,
                                 color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp, maxLines = 1,
                             )
                         }
@@ -418,13 +645,11 @@ fun PrimeWebPlayer(titleId: String, startSeason: Int, startEpisode: Int, onBack:
                         tint = Color.White,
                         modifier = Modifier.clip(CircleShape).clickable {
                             if (captionsOn) {
-                                webView?.js("try{window.jwplayer().setCurrentCaptions(-1)}catch(e){}")
-                                state.curText = -1
+                                selectText(-1)
                             } else {
                                 val first = state.text.firstOrNull { it.index > 0 && !it.name.equals("off", true) }
                                 if (first != null) {
-                                    webView?.js("try{window.jwplayer().setCurrentCaptions(${first.index})}catch(e){}")
-                                    state.curText = first.index
+                                    selectText(first.index)
                                 } else {
                                     tracksPage = TracksPage.Subtitles
                                     sheet = PlayerSheet.Tracks
@@ -455,13 +680,12 @@ fun PrimeWebPlayer(titleId: String, startSeason: Int, startEpisode: Int, onBack:
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     RoundIcon(Icons.Filled.Replay10, "Back 10", 40.dp) {
-                        webView?.js(videoJs("v.currentTime=Math.max(0,v.currentTime-10);")); poke++
+                        seekRel(-10_000); poke++
                     }
                     Box(
                         Modifier.size(70.dp).clip(CircleShape).background(Color(0xFF2A2F36).copy(alpha = 0.92f))
                             .clickable {
-                                val wv = webView
-                                if (state.playing) wv?.js(videoJs("v.pause();")) else wv?.js(videoJs("v.play();"))
+                                togglePlay()
                                 poke++
                             },
                         contentAlignment = Alignment.Center,
@@ -473,7 +697,7 @@ fun PrimeWebPlayer(titleId: String, startSeason: Int, startEpisode: Int, onBack:
                         )
                     }
                     RoundIcon(Icons.Filled.Forward10, "Forward 10", 40.dp) {
-                        webView?.js(videoJs("v.currentTime=v.currentTime+10;")); poke++
+                        seekRel(10_000); poke++
                     }
                 }
 
@@ -485,8 +709,7 @@ fun PrimeWebPlayer(titleId: String, startSeason: Int, startEpisode: Int, onBack:
                             .pointerInput(dur) {
                                 detectTapGestures { o ->
                                     val f = (o.x / size.width).coerceIn(0f, 1f)
-                                    webView?.js(videoJs("v.currentTime=${f * dur / 1000.0};"))
-                                    state.position = (f * dur).toLong()
+                                    seekToMs((f * dur).toLong())
                                     controls = true
                                 }
                             }
@@ -494,10 +717,7 @@ fun PrimeWebPlayer(titleId: String, startSeason: Int, startEpisode: Int, onBack:
                                 detectHorizontalDragGestures(
                                     onDragStart = { o -> scrub = (o.x / size.width).coerceIn(0f, 1f) },
                                     onDragEnd = {
-                                        scrub?.let { f ->
-                                            webView?.js(videoJs("v.currentTime=${(f * dur / 1000.0)};"))
-                                            state.position = (f * dur).toLong()
-                                        }
+                                        scrub?.let { f -> seekToMs((f * dur).toLong()) }
                                         scrub = null; poke++
                                     },
                                     onDragCancel = { scrub = null },
@@ -535,13 +755,11 @@ fun PrimeWebPlayer(titleId: String, startSeason: Int, startEpisode: Int, onBack:
                 page = tracksPage,
                 onPage = { tracksPage = it },
                 onAudio = { idx ->
-                    webView?.js("try{window.jwplayer().setCurrentAudioTrack($idx)}catch(e){}")
-                    state.curAudio = idx
+                    selectAudio(idx)
                     sheet = PlayerSheet.None
                 },
                 onText = { idx ->
-                    webView?.js("try{window.jwplayer().setCurrentCaptions($idx)}catch(e){}")
-                    state.curText = idx
+                    selectText(idx)
                     sheet = PlayerSheet.None
                 },
                 onClose = { sheet = PlayerSheet.None },
@@ -552,7 +770,7 @@ fun PrimeWebPlayer(titleId: String, startSeason: Int, startEpisode: Int, onBack:
             PlayerSheet.Speed -> Panel(title = "Playback speed", onClose = { sheet = PlayerSheet.None }) {
                 listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f).forEach { s ->
                     Option(if (s % 1f == 0f) "${s.toInt()}x" else "${s}x", state.rate == s) {
-                        webView?.js(videoJs("v.playbackRate=$s;"))
+                        setRate(s)
                         state.rate = s
                         sheet = PlayerSheet.None
                     }

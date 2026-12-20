@@ -144,48 +144,6 @@ object Repository {
     val genres: List<String>
         get() = catalog.flatMap { it.genres }.distinct().sorted()
 
-    /**
-     * The feed does not carry an Anime genre, so Anime is derived: animation and
-     * Japanese-language tags first, then known anime titles by name.
-     */
-    private val ANIME_TITLES = listOf(
-        "one piece", "naruto", "boruto", "bleach", "jujutsu kaisen", "demon slayer",
-        "attack on titan", "death note", "my hero academia", "pokemon", "dragon ball",
-        "spy x family", "chainsaw man", "hunter x hunter", "vinland saga", "tokyo ghoul",
-        "sword art online", "black clover", "fairy tail", "haikyuu", "blue lock",
-        "solo leveling", "jojo", "fullmetal alchemist", "cowboy bebop", "sailor moon",
-        "doraemon", "shinchan", "re:zero", "overlord", "mob psycho", "one punch man",
-        "violet evergarden", "your lie in april", "akame ga kill", "parasyte",
-        "steins gate", "code geass", "gintama", "food wars", "dr. stone", "fire force",
-        "hell's paradise", "kaiju no. 8", "sakamoto days", "blue exorcist", "psycho-pass",
-    )
-
-    fun isAnime(t: Title): Boolean =
-        t.genres.any { it.equals("Anime", true) || it.equals("Animation", true) } ||
-            t.genres.any { it.contains("Japanese", true) } ||
-            t.tags.any { it.equals("Anime", true) } ||
-            ANIME_TITLES.any { t.name.lowercase().contains(it) }
-
-    /** Anime titles pulled in by name, because the feed has no Anime rail. */
-    val animeSeeds = mutableStateListOf<Title>()
-    private var animeSeeded = false
-
-    private val ANIME_QUERIES = listOf(
-        "Naruto", "One Piece", "Demon Slayer", "Jujutsu Kaisen",
-        "Attack on Titan", "Death Note", "My Hero Academia", "Bleach",
-    )
-
-    suspend fun seedAnimeIfNeeded() {
-        if (animeSeeded || animeSeeds.size >= 4) return
-        animeSeeded = true
-        for (query in ANIME_QUERIES) {
-            if (animeSeeds.size >= 12) break
-            runCatching { search(query) }.getOrNull()?.forEach { t ->
-                if (isAnime(t) && animeSeeds.none { it.id == t.id }) animeSeeds.add(t)
-            }
-        }
-    }
-
     fun byId(id: String): Title? = cache[id]
 
     /** True while the rows on screen are the website's own home rows. */

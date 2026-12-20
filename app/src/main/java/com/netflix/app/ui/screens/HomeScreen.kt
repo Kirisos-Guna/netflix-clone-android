@@ -1,5 +1,6 @@
 ﻿package com.netflix.app.ui.screens
 
+import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
@@ -31,6 +32,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -48,8 +50,15 @@ import com.netflix.app.data.TitleType
 import com.netflix.app.ui.Nav
 import com.netflix.app.ui.components.*
 import com.netflix.app.ui.theme.FxColors
+import androidx.core.graphics.drawable.toBitmap
+import coil.imageLoader
+import coil.request.ImageRequest
+import coil.request.SuccessResult
 import com.netflix.app.ui.theme.NetflixWidthScale
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.math.sqrt
 
 @Composable
 fun HomeScreen(nav: Nav, filter: TitleType? = null, genre: String? = null, onBack: (() -> Unit)? = null) {
@@ -66,18 +75,14 @@ private fun HomeScreenBody(nav: Nav, filter: TitleType? = null, genre: String? =
 
     LaunchedEffect(Unit) {
         Repository.loadHome()
-        Repository.seedAnimeIfNeeded()
     }
-
-    fun inGenre(t: Title, g: String): Boolean =
-        if (g.equals("Anime", true)) Repository.isAnime(t) else g in t.genres
 
     val baseRows = Repository.rows.mapNotNull { row ->
         if (row.style == RowStyle.CONTINUE) {
             if (filter != null || genre != null) null else row
         } else {
             val items = row.items
-                .filter { t -> (filter == null || t.type == filter) && (genre == null || inGenre(t, genre)) }
+                .filter { t -> (filter == null || t.type == filter) && (genre == null || genre in t.genres) }
                 .distinctBy { it.id }
             if (items.isEmpty()) null else row.copy(items = items)
         }
@@ -113,19 +118,14 @@ private fun HomeScreenBody(nav: Nav, filter: TitleType? = null, genre: String? =
 
     // Extra category rails from the catalogue, for genres no rail covers yet.
     val usedTitles = deduped.map { it.title.lowercase() }.toSet()
-    val categoryList = (Repository.genres + "Anime").distinct().sortedBy { it.lowercase() }
+    val categoryList = Repository.genres.distinct().sortedBy { it.lowercase() }
     val genreRows = if (filter != null || genre != null) emptyList() else categoryList
         .asSequence()
         .filter { it.isNotBlank() && it.lowercase() !in usedTitles }
         .mapNotNull { g ->
-            val source = if (g.equals("Anime", true)) {
-                (Repository.catalog + Repository.animeSeeds).distinctBy { it.id }
-            } else {
-                Repository.catalog
-            }
-            val items = source
+            val items = Repository.catalog
                 .asSequence()
-                .filter { inGenre(it, g) }
+                .filter { g in it.genres }
                 .distinctBy { it.id }
                 .filter { seenIds.add(it.id) }
                 .take(20)
@@ -135,14 +135,7 @@ private fun HomeScreenBody(nav: Nav, filter: TitleType? = null, genre: String? =
         .take(8)
         .toList()
 
-    val rows = if (genre?.equals("Anime", true) == true) {
-        val animeItems = (Repository.catalog + Repository.animeSeeds)
-            .distinctBy { it.id }
-            .filter { (filter == null || it.type == filter) && Repository.isAnime(it) }
-        listOf(Row("Anime", animeItems, RowStyle.POSTER))
-    } else {
-        deduped + genreRows
-    }
+    val rows = deduped + genreRows
     val hero = rows.firstOrNull { it.style != RowStyle.CONTINUE }?.items?.firstOrNull()
     // The web feed carries ids only, so the hero starts with empty genres.
     // Pull its post once; cache is a snapshot state map, so the meta line
@@ -150,6 +143,29 @@ private fun HomeScreenBody(nav: Nav, filter: TitleType? = null, genre: String? =
     val liveHero = hero?.let { Repository.byId(it.id) ?: it }
     if (hero != null) {
         LaunchedEffect(hero.id) { Repository.ensure(hero.id) }
+    }
+    // Real Netflix home: the top-right corner background is tinted from the
+    // current hero artwork's palette (blue poster -> blue glow, red -> red).
+    // Sample the hero poster once per hero and drive the backdrop glow from it.
+    val context = LocalContext.current
+    val heroPoster = liveHero?.poster
+    val heroGlow by produceState<Color?>(initialValue = null, heroPoster) {
+        val url = heroPoster
+        if (url.isNullOrBlank()) {
+            value = null
+            return@produceState
+        }
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                val req = ImageRequest.Builder(context)
+                    .data(url)
+                    .allowHardware(false)
+                    .size(96)
+                    .build()
+                val res = context.imageLoader.execute(req)
+                if (res is SuccessResult) glowColorOf(res.drawable.toBitmap()) else null
+            }.getOrNull()
+        }
     }
 
     // The home is the NetMirror site's feed. No feed means no session (or the
@@ -167,6 +183,12 @@ private fun HomeScreenBody(nav: Nav, filter: TitleType? = null, genre: String? =
     // ~186 dp up; transparent at the top.
     val density = LocalDensity.current.density
     var topBarScrim by remember { mutableFloatStateOf(0f) }
+    // Real Netflix home backdrop alpha, measured on the phone's Netflix app
+    // (1080x2340 @3x, scrolling a frame at a time and sampling the page
+    // background): 1.0 while displacement <= ~196 dp, then linear to 0 at
+    // ~554 dp — past the hero the home is pure black. It tracks position, so
+    // scrolling back up brings the glow back.
+    var bgFade by remember { mutableFloatStateOf(1f) }
     var chipsVisible by remember { mutableStateOf(true) }
     var lastIndex by remember { mutableIntStateOf(0) }
     var lastOffset by remember { mutableIntStateOf(0) }
@@ -179,6 +201,7 @@ private fun HomeScreenBody(nav: Nav, filter: TitleType? = null, genre: String? =
             lastIndex = i
             lastOffset = o
             val dispDp = if (i > 0) 4000f else o / density
+            bgFade = 1f - ((dispDp - 196f) / 358f).coerceIn(0f, 1f)
             val prevD = lastDispDp
             lastDispDp = dispDp
             topBarScrim = when {
@@ -193,41 +216,82 @@ private fun HomeScreenBody(nav: Nav, filter: TitleType? = null, genre: String? =
 
     Box(
         Modifier.fillMaxSize().drawBehind {
-            // Real Netflix home backdrop (samples off the phone screenshot):
-            // #0C0C0C at the top easing to pure black at 640 dp, then a
-            // grey-white corner glow anchored at the top-right. The glow is
-            // two elliptical radials — a tight 185x300 dp core and a wide
-            // 420x1600 dp tail so it hugs the corner and runs down the edge.
-            drawRect(
-                brush = Brush.verticalGradient(
-                    colors = listOf(Color(0xFF0C0C0C), Color(0xFF000000)),
-                    startY = 0f,
-                    endY = 640.dp.toPx(),
-                ),
-            )
-            withTransform({
-                scale(1f, 1600f / 420f, pivot = Offset(size.width, 0f))
-            }) {
+            // Real Netflix home ambient backdrop, measured off the phone's app
+            // (1080x2340 @3x, Mega Verse blue hero) by sampling the background
+            // pixels in every clean strip and scrolling frame by frame:
+            //
+            //  - Screen-fixed behind the list, tinted by the hero artwork's own
+            //    hue (single hue everywhere: RGB 47,53,67 -> normalized
+            //    0.70,0.79,1.00 on the blue hero; base left 8,9,12).
+            //  - Layer 1, base vertical wash: constant 12/255 to 130 dp, then
+            //    smoothly to 0 at 663 dp (left edge 8,9,12 -> black at 663 dp).
+            //  - Layer 2, wide horizontal haze: 0 at left edge -> 7/255 at
+            //    right edge.
+            //  - Layer 3, corner glow: elliptical (x radius = 0.686 * y radius),
+            //    600 dp vertical radius, +50/255 at the top-right corner,
+            //    falling fast (45 at 30 dp, 21 at 163 dp, 9.5 at 230 dp, 4 at
+            //    297 dp, ~0 by 600 dp).
+            //  - Whole backdrop fades linearly 1 -> 0 as content displaces
+            //    196 dp -> 554 dp, so past the hero the page is pure black.
+            val fade = bgFade
+            if (fade > 0.002f) {
+                val raw = heroGlow ?: Color(0.70f, 0.79f, 1.00f)
+                val mx = maxOf(raw.red, raw.green, raw.blue).coerceAtLeast(0.001f)
+                val tint = Color(raw.red / mx, raw.green / mx, raw.blue / mx, 1f)
+                fun a(v: Float) = tint.copy(alpha = (v / 255f) * fade)
+
+                // Layer 1 — vertical base wash.
+                val baseEnd = 663f
                 drawRect(
-                    brush = Brush.radialGradient(
-                        0f to Color(0x0EFFFFFF),
-                        1f to Color(0x00FFFFFF),
-                        center = Offset(size.width, 0f),
-                        radius = 420.dp.toPx(),
+                    brush = Brush.verticalGradient(
+                        colorStops = arrayOf(
+                            0f to a(12f),
+                            130f / baseEnd to a(12f),
+                            197f / baseEnd to a(11f),
+                            297f / baseEnd to a(9f),
+                            397f / baseEnd to a(7f),
+                            497f / baseEnd to a(5f),
+                            597f / baseEnd to a(2f),
+                            1f to a(0f),
+                        ),
+                        startY = 0f,
+                        endY = baseEnd.dp.toPx(),
                     ),
                 )
-            }
-            withTransform({
-                scale(1f, 300f / 185f, pivot = Offset(size.width, 0f))
-            }) {
+                // Layer 2 — wide horizontal haze (left 0 -> right 7/255).
                 drawRect(
-                    brush = Brush.radialGradient(
-                        0f to Color(0x2FFFFFFF),
-                        1f to Color(0x00FFFFFF),
-                        center = Offset(size.width, 0f),
-                        radius = 185.dp.toPx(),
+                    brush = Brush.horizontalGradient(
+                        0f to a(0f),
+                        1f to a(7.3f),
                     ),
                 )
+                // Layer 3 — elliptical hero glow pinned to the top-right corner.
+                withTransform({
+                    scale(0.686f, 1f, pivot = Offset(size.width, 0f))
+                }) {
+                    drawRect(
+                        brush = Brush.radialGradient(
+                            colorStops = arrayOf(
+                                0f to a(54f),
+                                30f / 600f to a(49f),
+                                63f / 600f to a(42f),
+                                163f / 600f to a(22.5f),
+                                197f / 600f to a(16f),
+                                230f / 600f to a(10.2f),
+                                263f / 600f to a(5.6f),
+                                297f / 600f to a(4.4f),
+                                330f / 600f to a(3.4f),
+                                397f / 600f to a(3.2f),
+                                430f / 600f to a(1.8f),
+                                497f / 600f to a(2.0f),
+                                530f / 600f to a(1.3f),
+                                600f / 600f to a(0f),
+                            ),
+                            center = Offset(size.width, 0f),
+                            radius = 600.dp.toPx(),
+                        ),
+                    )
+                }
             }
         },
     ) {
@@ -609,4 +673,102 @@ fun BrowseScreen(kind: String, genre: String, nav: Nav) {
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         HomeScreen(nav, filter, genre.takeIf { it != "all" }, onBack = { nav.back() })
     }
+}
+
+/**
+ * Derives the home backdrop's tint from the hero artwork the way the real app
+ * reads as: the dominant hue of the artwork's top-right region (where the
+ * corner glow physically sits), not the mean of the whole image. On the real
+ * app a blue-framed hero gives a blue corner and a warm poster gives a warm
+ * corner; sampling the top-right block reproduces that — Young Sheldon's pale
+ * blue sky wins there, Idli Kadai's warm wall wins there, while a whole-poster
+ * average got pulled grey/red by titles and skin.
+ *
+ * Pixels are bucketed by hue (24 x 15 deg), weighted by chroma * sqrt(lum);
+ * the winning bucket plus its neighbours are averaged, then saturation is
+ * pulled into the 0.30..0.45 band the real backdrop uses (measured on the
+ * phone: blue hero corner RGB 47,53,67 -> normalized 0.70,0.79,1.00, sat
+ * 0.30). Returns null when no usable colour — the draw falls back to blue.
+ */
+private fun glowColorOf(bmp: Bitmap): Color? {
+    val w = bmp.width
+    val h = bmp.height
+    if (w <= 0 || h <= 0) return null
+    val nb = 24
+    val weight = FloatArray(nb)
+    val sr = FloatArray(nb)
+    val sg = FloatArray(nb)
+    val sb = FloatArray(nb)
+    val xStart = w / 2
+    val yEnd = maxOf(1, (h * 0.30f).toInt())
+    val step = maxOf(1, minOf(w, h) / 64)
+    var y = 0
+    while (y < yEnd) {
+        var x = xStart
+        while (x < w) {
+            val p = bmp.getPixel(x, y)
+            val r = ((p shr 16) and 0xFF) / 255f
+            val g = ((p shr 8) and 0xFF) / 255f
+            val b = (p and 0xFF) / 255f
+            val mx = maxOf(r, g, b)
+            val mn = minOf(r, g, b)
+            val chroma = mx - mn
+            val lum = 0.299f * r + 0.587f * g + 0.114f * b
+            if (chroma >= 0.06f && lum >= 0.06f) {
+                val hue = hueOf(r, g, b, mx, chroma)
+                val bi = ((hue / 360f) * nb).toInt().coerceIn(0, nb - 1)
+                val wt = chroma * sqrt(lum)
+                weight[bi] += wt
+                sr[bi] += r * wt
+                sg[bi] += g * wt
+                sb[bi] += b * wt
+            }
+            x += step
+        }
+        y += step
+    }
+    var best = -1
+    var bestW = 0f
+    for (i in 0 until nb) {
+        val sum = weight[i] + weight[(i + 1) % nb] + weight[(i + nb - 1) % nb]
+        if (sum > bestW) {
+            bestW = sum
+            best = i
+        }
+    }
+    if (best < 0) return null
+    var tr = 0f
+    var tg = 0f
+    var tb = 0f
+    var tw = 0f
+    for (k in intArrayOf((best + nb - 1) % nb, best, (best + 1) % nb)) {
+        if (weight[k] > 0f) {
+            tr += sr[k]
+            tg += sg[k]
+            tb += sb[k]
+            tw += weight[k]
+        }
+    }
+    if (tw <= 0f) return null
+    val r = tr / tw
+    val g = tg / tw
+    val b = tb / tw
+    val mx = maxOf(r, g, b)
+    val mn = minOf(r, g, b)
+    if (mx <= 0.001f) return null
+    val chroma = mx - mn
+    val hue = hueOf(r, g, b, mx, chroma)
+    val sat = ((chroma / mx) * 0.6f).coerceIn(0.30f, 0.45f)
+    return Color.hsv(hue, sat, 1f)
+}
+
+private fun hueOf(r: Float, g: Float, b: Float, mx: Float, chroma: Float): Float {
+    if (chroma <= 0.0001f) return 0f
+    var h = when (mx) {
+        r -> 60f * (((g - b) / chroma) % 6f)
+        g -> 60f * (((b - r) / chroma) + 2f)
+        else -> 60f * (((r - g) / chroma) + 4f)
+    }
+    if (h < 0f) h += 360f
+    return h
 }

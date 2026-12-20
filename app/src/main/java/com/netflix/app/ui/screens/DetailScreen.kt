@@ -5,6 +5,7 @@ package com.netflix.app.ui.screens
 import android.content.Intent
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -24,12 +25,18 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import kotlin.math.min
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
@@ -929,7 +936,10 @@ private fun DetailScreenBody(id: String, nav: Nav, autoDownload: Boolean = false
             CircleIcon(AppIcons.Back, "Back") { nav.back() }
         }
         Row(Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(10.dp)) {
-            CircleIcon(AppIcons.Cast, "Cast") {}
+            Box(
+                Modifier.size(38.dp).clip(CircleShape).background(Color(0xCC2A2A2A)).clickable {},
+                contentAlignment = Alignment.Center,
+            ) { NfDetailCastGlyph(Modifier.size(width = 15.dp, height = 12.8.dp)) }
         }
 
         if (downloadMenuOpen) {
@@ -1387,9 +1397,52 @@ fun WideButton(text: String, icon: ImageVector, bg: Color, fg: Color, onClick: (
 @Composable
 fun CircleIcon(icon: ImageVector, label: String? = null, onClick: () -> Unit) {
     Box(
-        Modifier.size(34.dp).clip(CircleShape).background(Color(0xCC2A2A2A)).clickable(onClick = onClick),
+        Modifier.size(38.dp).clip(CircleShape).background(Color(0xCC2A2A2A)).clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) { Icon(icon, label, tint = Color.White, modifier = Modifier.size(20.dp)) }
+}
+
+/**
+ * Real Netflix detail-page cast mark, traced from the phone capture (27 x 23 px
+ * ink at 648 px width): rounded screen outline whose lower-left corner opens
+ * into one quarter wave plus the solid corner dot — one wave, not the two-wave
+ * generic glyph. Draws in a 27 x 23 unit box scaled uniformly.
+ */
+@Composable
+private fun NfDetailCastGlyph(modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val s = minOf(size.width / 27f, size.height / 23f)
+        val ox = (size.width - 27f * s) / 2f
+        val oy = (size.height - 23f * s) / 2f
+        val stroke = 3f * s
+        val left = ox + 1.5f * s
+        val top = oy + 1.5f * s
+        val right = ox + 25.5f * s
+        val bottom = oy + 21.5f * s
+        val cr = 3f * s
+        val waveR = 8.1f * s
+        val outline = Path().apply {
+            moveTo(left, bottom - waveR)
+            lineTo(left, top + cr)
+            arcTo(Rect(left, top, left + 2 * cr, top + 2 * cr), 180f, 90f, false)
+            lineTo(right - cr, top)
+            arcTo(Rect(right - 2 * cr, top, right, top + 2 * cr), 270f, 90f, false)
+            lineTo(right, bottom - cr)
+            arcTo(Rect(right - 2 * cr, bottom - 2 * cr, right, bottom), 0f, 90f, false)
+            lineTo(ox + 13.5f * s, bottom)
+        }
+        drawPath(outline, Color.White, style = Stroke(stroke, cap = StrokeCap.Round, join = StrokeJoin.Round))
+        drawArc(
+            color = Color.White,
+            startAngle = 270f,
+            sweepAngle = 90f,
+            useCenter = false,
+            topLeft = Offset(left - waveR, bottom - waveR),
+            size = Size(waveR * 2f, waveR * 2f),
+            style = Stroke(stroke, cap = StrokeCap.Round),
+        )
+        drawCircle(Color.White, radius = 3.1f * s, center = Offset(ox + 2.7f * s, oy + 19.6f * s))
+    }
 }
 
 private fun detailOf(t: Title, vararg keys: String): String? =

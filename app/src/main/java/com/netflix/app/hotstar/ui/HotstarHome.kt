@@ -59,11 +59,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
@@ -79,6 +81,8 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.netflix.app.data.DownloadMeta
+import com.netflix.app.data.OfflineDownloads
 import com.netflix.app.hotstar.data.ContinueEntry
 import com.netflix.app.hotstar.data.ContinueStore
 import com.netflix.app.hotstar.data.HsRepo
@@ -119,6 +123,10 @@ fun HotstarHome(onExit: () -> Unit, onPlayOffline: (String) -> Unit = {}) {
     var detail by remember { mutableStateOf<HsTitle?>(null) }
     var settings by remember { mutableStateOf(false) }
     var playing by remember { mutableStateOf<Pair<HsTitle, String>?>(null) }
+    // Offline playback stays inside the Hotstar front end: the request id opens
+    // Hotstar's own player on the cached copy instead of the Netflix-styled
+    // offline player.
+    var offlinePlay by remember { mutableStateOf<String?>(null) }
     var continueMenu by remember { mutableStateOf<ContinueEntry?>(null) }
     var downloadsOpen by remember { mutableStateOf(false) }
     var downloadsSeries by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -138,6 +146,7 @@ fun HotstarHome(onExit: () -> Unit, onPlayOffline: (String) -> Unit = {}) {
 
     BackHandler {
         when {
+            offlinePlay != null -> offlinePlay = null
             playing != null -> playing = null
             downloadsSeries != null -> downloadsSeries = null
             downloadsOpen -> downloadsOpen = false
@@ -149,9 +158,11 @@ fun HotstarHome(onExit: () -> Unit, onPlayOffline: (String) -> Unit = {}) {
     }
 
     BoxWithConstraints(Modifier.fillMaxSize().background(BgBase)) {
-        // 85% of the viewport, so the next card peeks about 38 dp, as on the app.
-        val cardWidth = maxWidth * 0.85f
-        val heroHeight = cardWidth * 1.37f
+        // Hero geometry measured off the updated JioHotstar hero capture
+        // (646 px -> 360 dp): active card 294.8 x 374.8 dp, 20.6 dp left inset.
+        val u = maxWidth / 360f
+        val cardWidth = u * 294.8f
+        val heroHeight = u * 374.8f
 
         Box(Modifier.fillMaxSize()) {
             val scope = rememberCoroutineScope()
@@ -183,7 +194,7 @@ fun HotstarHome(onExit: () -> Unit, onPlayOffline: (String) -> Unit = {}) {
                         titleId = tid,
                         title = ttitle,
                         onBack = { downloadsSeries = null },
-                        onPlayOffline = onPlayOffline,
+                        onPlayOffline = { req -> offlinePlay = req },
                     )
                 }
                 downloadsOpen -> HotstarDownloadsScreen(
@@ -275,6 +286,29 @@ fun HotstarHome(onExit: () -> Unit, onPlayOffline: (String) -> Unit = {}) {
                             downloadsOpen = true
                         },
                     )
+                }
+            }
+
+            offlinePlay?.let { req ->
+                val meta = remember(req) {
+                    val d = OfflineDownloads.get(req) ?: run {
+                        OfflineDownloads.refresh()
+                        OfflineDownloads.get(req)
+                    }
+                    d?.let { DownloadMeta.from(it.request.data.toString(Charsets.UTF_8)) }
+                }
+                if (meta != null) {
+                    key(req) {
+                        HotstarPlayer(
+                            item = HsTitle(meta.titleId.ifBlank { meta.playId }, meta.title.ifBlank { "Downloaded" }),
+                            playId = meta.playId,
+                            offlineRequestId = req,
+                            onExit = { offlinePlay = null },
+                            onOpenDownloads = { offlinePlay = null },
+                        )
+                    }
+                } else {
+                    LaunchedEffect(req) { offlinePlay = null }
                 }
             }
         }
@@ -508,20 +542,50 @@ private fun ForYouHeader(onClick: () -> Unit) {
 
 // --------------------------------------------------------------------- hero deck
 
-private data class DeckLayer(val item: Int, val x: Float, val y: Float, val z: Int)
+/**
+ * Slot geometry for the fanned hero deck. Depths -2..3 in baseline dp on a
+ * 360 dp screen, measured from the updated JioHotstar capture:
+ * active card [20.6..315.4] x [0..374.8] dp with 22 dp corners; two cards fan
+ * behind on the right (heights 353.5 / 333.4 dp, 16 dp corners, right edges
+ * 328.2 / 342.5 dp) and the previous card peeks 7.2 dp on the left.
+ */
+private data class DeckLayer(
+    val item: Int,
+    val d: Int,
+    val xPx: Int,
+    val yPx: Int,
+    val w: Dp,
+    val h: Dp,
+    val corner: Dp,
+    val chrome: Float,
+    val score: Float,
+)
+
+private val HeroDeckLeft = floatArrayOf(-273.7f, -272.1f, 20.6f, 50.15f, 80.25f, 125.4f)
+private val HeroDeckTop = floatArrayOf(15.9f, 5.9f, 0f, 10.65f, 20.7f, 30.65f)
+private val HeroDeckW = floatArrayOf(269.7f, 285.5f, 294.8f, 278.05f, 262.25f, 246.6f)
+private val HeroDeckH = floatArrayOf(343.0f, 363.0f, 374.8f, 353.5f, 333.4f, 313.5f)
+private val HeroDeckR = floatArrayOf(16f, 11.2f, 22f, 15.6f, 16f, 16f)
+
+/** Linear interpolation across the measured depth slots (index 0 = depth -2). */
+private fun heroSlot(depth: Float, values: FloatArray): Float {
+    val d = depth.coerceIn(-2f, 3f)
+    val i0 = kotlin.math.floor(d.toDouble()).toInt().coerceIn(-2, 2)
+    val t = d - i0
+    return values[i0 + 2] + (values[i0 + 3] - values[i0 + 2]) * t
+}
 
 /**
- * The hero is a deck, not a rail: the active card sits on top with the next two
- * cards fanned out behind it (16 dp right, 8 dp down each), exactly as the app
- * stacks them. Dragging pulls the top card away and the deck steps forward.
+ * The hero is a deck, not a rail: the active card sits on top with the next
+ * cards fanned behind it and the previous card peeking from the left. Dragging
+ * (or the 6 s timer) eases the whole fan one slot forward; slots interpolate
+ * continuously so geometry morphs between the measured positions.
  */
 @Composable
 private fun HeroDeck(pages: List<HsTitle>, cardWidth: Dp, heroHeight: Dp, onOpen: (HsTitle) -> Unit, onPlay: (HsTitle, String) -> Unit) {
     val density = LocalDensity.current
     val widthPx = with(density) { cardWidth.toPx() }
-    val stepX = with(density) { 16.dp.toPx() }
-    val stepY = with(density) { 8.dp.toPx() }
-    val inset = with(density) { 16.dp.toPx() }
+    val u = cardWidth.value / 294.8f
     val scope = rememberCoroutineScope()
 
     var index by remember { mutableIntStateOf(0) }
@@ -579,68 +643,60 @@ private fun HeroDeck(pages: List<HsTitle>, cardWidth: Dp, heroHeight: Dp, onOpen
             },
     ) {
         val n = pages.size
-        val f = abs(drag)
-        val forward = drag <= 0f
-        // A loop of cards: the one just passed peeks from the left showing its
-        // right edge, the next ones fan out to the right, and the index wraps.
         val layers = ArrayList<DeckLayer>(6)
-        if (forward) {
-            layers += DeckLayer(index, inset - f * widthPx, f * stepY, 0)
-            for (k in 1..3) {
-                layers += DeckLayer(
-                    (index + k) % n,
-                    inset + (k - f) * stepX,
-                    (k - f) * stepY,
-                    k,
-                )
-            }
+        for (d in -2..3) {
+            if (n < 6 && abs(d) >= n) continue
+            val item = ((index + d) % n + n) % n
+            val depth = d + drag
+            val x = heroSlot(depth, HeroDeckLeft) * u
+            val y = heroSlot(depth, HeroDeckTop) * u
+            val w = heroSlot(depth, HeroDeckW) * u
+            val h = heroSlot(depth, HeroDeckH) * u
+            val r = heroSlot(depth, HeroDeckR) * u
             layers += DeckLayer(
-                (index - 1 + n) % n,
-                inset - widthPx - f * stepX,
-                (1f + f) * stepY,
-                1,
-            )
-        } else {
-            layers += DeckLayer(
-                (index - 1 + n) % n,
-                inset - widthPx * (1f - f),
-                (1f - f) * stepY,
-                0,
-            )
-            layers += DeckLayer(index, inset + f * stepX, f * stepY, 1)
-            for (k in 1..2) {
-                layers += DeckLayer(
-                    (index + k) % n,
-                    inset + (k + f) * stepX,
-                    (k + f) * stepY,
-                    k + 1,
-                )
-            }
-            layers += DeckLayer(
-                (index - 2 + n) % n,
-                inset - widthPx - (1f - f) * stepX,
-                (2f - f) * stepY,
-                2,
+                item = item,
+                d = d,
+                xPx = with(density) { x.dp.roundToPx() },
+                yPx = with(density) { y.dp.roundToPx() },
+                w = w.dp,
+                h = h.dp,
+                corner = r.dp,
+                chrome = (1f - abs(depth)).coerceIn(0f, 1f),
+                score = abs(depth),
             )
         }
-        layers.sortedByDescending { it.z }.forEach { layer ->
+        // Farthest layers first; on a tie the outgoing card keeps the top edge.
+        layers.sortWith(compareByDescending<DeckLayer> { it.score }.thenByDescending { it.d })
+        layers.forEach { layer ->
             Box(
                 Modifier
-                    .offset { IntOffset(layer.x.roundToInt(), layer.y.roundToInt()) }
-                    .width(cardWidth)
-                    .height(heroHeight),
+                    .offset { IntOffset(layer.xPx, layer.yPx) }
+                    .width(layer.w)
+                    .height(layer.h),
             ) {
-                HeroCard(pages[layer.item], onClick = { onOpen(pages[layer.item]) }, onPlay = { onPlay(pages[layer.item], pages[layer.item].id) })
+                HeroCard(
+                    pages[layer.item],
+                    corner = layer.corner,
+                    chromeAlpha = layer.chrome,
+                    onClick = { onOpen(pages[layer.item]) },
+                    onPlay = { onPlay(pages[layer.item], pages[layer.item].id) },
+                )
             }
         }
     }
 }
 
 @Composable
-private fun HeroCard(item: HsTitle, onClick: () -> Unit, onPlay: () -> Unit) {
+private fun HeroCard(
+    item: HsTitle,
+    corner: Dp = 24.dp,
+    chromeAlpha: Float = 1f,
+    onClick: () -> Unit,
+    onPlay: () -> Unit,
+) {
     Box(
         Modifier.fillMaxSize()
-            .clip(RoundedCornerShape(24.dp))
+            .clip(RoundedCornerShape(corner))
             .clickable(onClick = onClick),
     ) {
         AsyncImage(
@@ -661,7 +717,7 @@ private fun HeroCard(item: HsTitle, onClick: () -> Unit, onPlay: () -> Unit) {
         )
         item.badge?.let { badge ->
             Row(
-                Modifier.align(Alignment.TopStart).padding(14.dp)
+                Modifier.align(Alignment.TopStart).padding(14.dp).alpha(chromeAlpha)
                     .clip(RoundedCornerShape(8.dp))
                     .background(Color(0x99000000))
                     .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(8.dp))
@@ -680,40 +736,105 @@ private fun HeroCard(item: HsTitle, onClick: () -> Unit, onPlay: () -> Unit) {
             }
         }
 
-        Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(14.dp)) {
-            Text(
-                item.meta,
-                color = Color(0xFFD5D9E6),
-                fontSize = 12.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(Modifier.height(10.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Row(
-                    Modifier.weight(1f).height(42.dp).clip(RoundedCornerShape(10.dp))
-                        .background(Color(0x66000000))
-                        .border(1.dp, Color(0x26FFFFFF), RoundedCornerShape(10.dp))
-                        .clickable(onClick = onPlay),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(AppIcons.Play, null, tint = Color.White, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Watch Now", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                }
-                Spacer(Modifier.width(8.dp))
-                Box(
-                    Modifier.size(42.dp).clip(CircleShape)
-                        .background(Color(0x66000000))
-                        .border(1.dp, Color(0x33FFFFFF), CircleShape)
-                        .clickable(onClick = onClick),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(AppIcons.Add, "Add to watchlist", tint = Color.White, modifier = Modifier.size(22.dp))
-                }
+        // Updated JioHotstar hero chrome, measured from the real app capture:
+        // meta line bottom-left; bottom-right stacks two 40 dp frosted-glass
+        // circles with a 7 dp gap — watchlist (white check when saved, plus
+        // otherwise) above play (milky white glass, dark rounded triangle).
+        Text(
+            item.meta,
+            color = Color(0xFFD5D9E6),
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.align(Alignment.BottomStart).padding(start = 12.dp, end = 64.dp, bottom = 13.dp)
+                .alpha(chromeAlpha),
+        )
+        val inList = HsRepo.watchlisted(item.id)
+        Column(
+            Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = 7.dp).alpha(chromeAlpha),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            Box(
+                Modifier.size(40.dp).clip(CircleShape)
+                    .background(Brush.verticalGradient(listOf(Color(0x17FFFFFF), Color(0x2BFFFFFF))))
+                    .border(
+                        1.dp,
+                        Brush.verticalGradient(listOf(Color(0x8CFFFFFF), Color(0x33FFFFFF), Color(0x14FFFFFF))),
+                        CircleShape,
+                    )
+                    .clickable { HsRepo.toggleWatchlist(item.id) },
+                contentAlignment = Alignment.Center,
+            ) {
+                if (inList) HeroCheckGlyph(Modifier.size(width = 12.dp, height = 10.dp))
+                else HeroPlusGlyph(Modifier.size(14.dp))
+            }
+            Box(
+                Modifier.size(40.dp).clip(CircleShape)
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(Color(0x99E6ECF7), Color(0xB0E8EDF8), Color(0xC9E8EDF8)),
+                        ),
+                    )
+                    .border(
+                        1.dp,
+                        Brush.verticalGradient(listOf(Color(0xD9FFFFFF), Color(0x80FFFFFF))),
+                        CircleShape,
+                    )
+                    .clickable(onClick = onPlay),
+                contentAlignment = Alignment.Center,
+            ) {
+                HeroPlayGlyph(Modifier.size(40.dp))
             }
         }
+    }
+}
+
+/** White rounded check mark for the hero's watchlist glass circle (traced 10 x 7.4 dp ink). */
+@Composable
+private fun HeroCheckGlyph(modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val w = size.width
+        val h = size.height
+        val stroke = 1.9.dp.toPx()
+        val p = Path().apply {
+            moveTo(w * 0.12f, h * 0.55f)
+            lineTo(w * 0.38f, h * 0.82f)
+            lineTo(w * 0.86f, h * 0.16f)
+        }
+        drawPath(p, Color.White, style = Stroke(stroke, cap = StrokeCap.Round, join = StrokeJoin.Round))
+    }
+}
+
+/** White plus for the hero's watchlist glass circle when the title is not saved. */
+@Composable
+private fun HeroPlusGlyph(modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val w = size.width
+        val h = size.height
+        val stroke = 2.dp.toPx()
+        drawLine(Color.White, Offset(w * 0.5f, h * 0.1f), Offset(w * 0.5f, h * 0.9f), stroke, StrokeCap.Round)
+        drawLine(Color.White, Offset(w * 0.1f, h * 0.5f), Offset(w * 0.9f, h * 0.5f), stroke, StrokeCap.Round)
+    }
+}
+
+/** Dark rounded play triangle inside the hero's frosted play circle (9 x 10.6 dp ink, +1 dp right). */
+@Composable
+private fun HeroPlayGlyph(modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val s = size.minDimension
+        val u = s / 40f
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+        val tri = Path().apply {
+            moveTo(cx - 3.3f * u, cy - 4.8f * u)
+            lineTo(cx + 5.6f * u, cy + 0.4f * u)
+            lineTo(cx - 3.3f * u, cy + 5.6f * u)
+            close()
+        }
+        val ink = Color(0xFF0D0E13)
+        drawPath(tri, ink)
+        drawPath(tri, ink, style = Stroke(width = 2.0f * u, join = StrokeJoin.Round))
     }
 }
 
