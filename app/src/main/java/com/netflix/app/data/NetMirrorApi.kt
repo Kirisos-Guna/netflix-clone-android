@@ -64,6 +64,31 @@ object NetMirrorApi {
     /** NetMirror's CDN answers with its "Too Many Requests" clip when the IP is hammered. */
     class ThrottledException(message: String) : Exception(message)
 
+    /**
+     * True when an HLS master playlist (or a stream URL) is the CDN's
+     * "STOP Abuse" placeholder instead of media: its variants point at the
+     * fixed `files/220884/...` clip or carry `in=unknown`. The site serves it
+     * whenever the visitor's session is missing/stale or the network is being
+     * rate-limited, so every player checks for it before trusting a stream.
+     */
+    fun isAbusePlaylist(body: String): Boolean {
+        if (!body.contains("#EXTM3U")) return false
+        return body.contains("/files/220884/") || body.contains("in=unknown")
+    }
+
+    fun isAbuseUrl(url: String): Boolean =
+        url.contains("/files/220884/") || url.contains("in=unknown")
+
+    /**
+     * `https://netNN.cc/` when [url] sits on the site's rotating player hosts
+     * (net52.cc -> net89.cc -> net90.cc). The master playlist served from that
+     * host answers 404 unless Referer is that same host's origin.
+     */
+    fun siteOriginOf(url: String): String? {
+        val host = Regex("^https?://(net\\d+\\.cc)(?:[/?]|$)").find(url)?.groupValues?.get(1) ?: return null
+        return "https://$host/"
+    }
+
     // ------------------------------------------------------------------ pacing
     //
     // The API tolerates roughly one call every few hundred ms. Firing a whole

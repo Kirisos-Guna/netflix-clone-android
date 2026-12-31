@@ -178,30 +178,35 @@ object Repository {
                 rowMap.clear()
                 rows.clear()
                 rowMap["Continue Watching"] = Row("Continue Watching", emptyList(), RowStyle.CONTINUE)
+                // Rank is a property of today's rail position, not of the title:
+                // number every Top 10 rail 1..10 from its own order and reuse that
+                // map for the TOP 10 badge on the regular rails. Keeping a stale
+                // rank on the shared cache entry is what scrambled the numerals
+                // (2, 7, 4, 3, 1 ...) whenever the rail order moved between loads.
+                val topRails = web.filter { it.title.startsWith("Top 10", true) }
+                val rankById = HashMap<String, Int>()
+                topRails.forEach { rail ->
+                    rail.ids.forEachIndexed { i, id -> rankById.putIfAbsent(id, i + 1) }
+                }
                 web.forEach { rail ->
                     val top = rail.title.startsWith("Top 10", true)
                     val items = rail.ids.mapIndexed { index, id ->
-                        val known = cache[id]
-                        if (known != null && (!top || known.top10Rank != null)) known
-                        else {
-                            val title = (known ?: Title(
-                                id = id,
-                                name = names[id].orEmpty(),
-                                type = TitleType.MOVIE,
-                                year = 0,
-                                maturity = "",
-                                synopsis = "",
-                                genres = emptyList(),
-                                cast = emptyList(),
-                                creators = "",
-                                poster = NetMirrorApi.poster(id),
-                                backdrop = NetMirrorApi.backdrop(id),
-                                matchPct = 90,
-                            ).also { cache[id] = it; origins[id] = NetMirrorApi.DEFAULT_ORIGIN })
-                                .copy(top10Rank = if (top) index + 1 else known?.top10Rank)
-                            cache[id] = title
-                            title
-                        }
+                        val known = cache[id] ?: Title(
+                            id = id,
+                            name = names[id].orEmpty(),
+                            type = TitleType.MOVIE,
+                            year = 0,
+                            maturity = "",
+                            synopsis = "",
+                            genres = emptyList(),
+                            cast = emptyList(),
+                            creators = "",
+                            poster = NetMirrorApi.poster(id),
+                            backdrop = NetMirrorApi.backdrop(id),
+                            matchPct = 90,
+                        ).also { cache[id] = it; origins[id] = NetMirrorApi.DEFAULT_ORIGIN }
+                        known.copy(top10Rank = if (top) index + 1 else rankById[id])
+                            .also { cache[id] = it }
                     }
                     rowMap[rail.title] = Row(rail.title, items, if (top) RowStyle.TOP10 else RowStyle.POSTER)
                 }
@@ -339,6 +344,7 @@ object Repository {
         rowMap.clear()
         rows.clear()
         rowMap["Continue Watching"] = Row("Continue Watching", emptyList(), RowStyle.CONTINUE)
+        val restored = ArrayList<Row>()
         for (i in 0 until arr.length()) {
             val rowJson = arr.optJSONObject(i) ?: continue
             val title = rowJson.optString("title")
@@ -353,7 +359,24 @@ object Repository {
                 cache[t.id] = t
                 NetMirrorApi.originOf(t.backdrop)?.let { origins[t.id] = it }
             }
-            if (items.isNotEmpty()) rowMap[title] = Row(title, items, style)
+            if (items.isNotEmpty()) restored += Row(title, items, style)
+        }
+        // Snapshots written before the rank fix (or before the rail reordered)
+        // carry per-title stale numerals: renumber every Top 10 rail 1..10 from
+        // its saved order, and drive the regular-rail badges from that map.
+        val rankById = HashMap<String, Int>()
+        restored.forEach { row ->
+            if (row.style != RowStyle.TOP10) return@forEach
+            row.items.forEachIndexed { idx, t -> rankById.putIfAbsent(t.id, idx + 1) }
+        }
+        restored.forEach { row ->
+            val fixed = if (row.style == RowStyle.TOP10) {
+                row.copy(items = row.items.mapIndexed { idx, t -> t.copy(top10Rank = idx + 1) })
+            } else {
+                row.copy(items = row.items.map { t -> t.copy(top10Rank = rankById[t.id]) })
+            }
+            fixed.items.forEach { cache[it.id] = it }
+            rowMap[fixed.title] = fixed
         }
         publish()
     }
@@ -609,6 +632,13 @@ object AppState {
 
     /** Which play id (episode or movie) each title's mark belongs to. */
     private val lastPlay = mutableStateMapOf<String, String>()
+
+    /**
+     * titleId → the season number that episode sits in. The detail page and
+     * the player need it to reopen a series on the season the viewer was
+     * actually watching (Netflix does this), not the site's "latest season".
+     */
+    private val lastSeason = mutableStateMapOf<String, Int>()
     private var loadedFor: String? = null
 
     /** Reopens the profile whose library was last in use. */
@@ -631,6 +661,7 @@ object AppState {
         liked.clear(); liked.putAll(AppStore.liked(p.id))
         progress.clear(); progress.putAll(AppStore.progress(p.id))
         lastPlay.clear(); lastPlay.putAll(AppStore.lastPlay(p.id))
+        lastSeason.clear(); lastSeason.putAll(AppStore.lastSeason(p.id))
     }
 
     private fun pid(): String =
@@ -691,6 +722,16 @@ object AppState {
 
     /** The play id (episode or movie) of the last watch mark, if any. */
     fun resumePlayId(titleId: String): String? = lastPlay[titleId]
+
+    /** Records which season the title's current episode belongs to. */
+    fun rememberSeason(titleId: String, season: Int) {
+        if (titleId.isBlank() || season <= 0 || lastSeason[titleId] == season) return
+        lastSeason[titleId] = season
+        AppStore.setLastSeason(pid(), lastSeason.toMap())
+    }
+
+    /** The season the title's watch mark was last playing, if known. */
+    fun seasonOf(titleId: String): Int? = lastSeason[titleId]
 
     /**
      * The fraction to resume at, or null when the mark belongs to a different

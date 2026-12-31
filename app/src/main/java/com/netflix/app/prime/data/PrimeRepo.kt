@@ -2,13 +2,16 @@ package com.netflix.app.prime.data
 
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -33,6 +36,13 @@ object PrimeRepo {
     private val cache = LinkedHashMap<String, Title>()
     private val detailed = HashSet<String>()
     private var loaded = false
+
+    /** Seasons currently fetching their full episode list, keyed `"titleId|seasonNumber"`. */
+    val seasonLoading = mutableStateMapOf<String, Boolean>()
+    private val seasonLocks = HashMap<String, Mutex>()
+
+    private fun seasonLock(titleId: String, seasonNumber: Int): Mutex =
+        synchronized(seasonLocks) { seasonLocks.getOrPut("$titleId|$seasonNumber") { Mutex() } }
 
     /** Compact post.php metadata used to rank related titles. */
     private data class RelatedMeta(
@@ -360,8 +370,10 @@ object PrimeRepo {
     /** Episode id for a series episode, otherwise the title id the site plays. */
     fun playId(title: Title, season: Int, episode: Int): String {
         if (title.kind == Kind.Series && season > 0) {
-            title.seasons.getOrNull(season - 1)?.episodes?.getOrNull(episode - 1)
-                ?.videoUrl?.takeIf { it.isNotBlank() }?.let { return it }
+            val s = title.seasons.firstOrNull { it.number == season }
+            val ep = s?.episodes?.firstOrNull { it.number == episode }
+                ?: s?.episodes?.getOrNull(episode - 1)
+            ep?.videoUrl?.takeIf { it.isNotBlank() }?.let { return it }
         }
         return title.id
     }
@@ -437,9 +449,10 @@ object PrimeRepo {
     }
 
     /**
-     * post.php returns one season of episodes plus the `season[]` index. Older
-     * seasons are fetched from episodes.php; a series opens with every season
-     * populated so the season picker works.
+     * post.php returns page 1 (10 items) of the current season's episodes plus
+     * the `season[]` index (`s` = number, `id` = season id, `ep` = total count).
+     * Every season's full page range is fetched from episodes.php so counts and
+     * lists are complete (e.g. 24 episodes, not 10) and the picker is reliable.
      */
     private suspend fun seasonList(id: String, post: JSONObject): List<Season> {
         val refs = post.optJSONArray("season")
@@ -448,82 +461,155 @@ object PrimeRepo {
         }.orEmpty()
         if (refs == null && inlineObjs.isEmpty()) return emptyList()
 
-        fun episodesOf(objs: List<JSONObject>): List<Episode> = parseEpisodes(objs)
+        data class Ref(val num: Int, val sid: String, val expected: Int)
 
-        // The post's own episodes are the current season, matched by their `s`.
-        val current = episodesOf(inlineObjs)
-        val currentNumber = current.firstOrNull()?.season ?: 1
-
-        val numbers = ArrayList<Pair<Int, String>>() // season number -> season id
+        val numbers = ArrayList<Ref>()
         if (refs != null) {
             for (i in 0 until refs.length()) {
                 val o = refs.optJSONObject(i) ?: continue
                 val sid = o.optString("id")
-                val num = o.optString("s").filter { it.isDigit() }.toIntOrNull() ?: (i + 1)
-                if (sid.isNotBlank()) numbers += num to sid
+                val num = seasonNumberOf(o.optString("s")) ?: (i + 1)
+                val expected = o.optString("ep").filter { it.isDigit() }.toIntOrNull() ?: 0
+                if (sid.isNotBlank() && numbers.none { it.num == num }) {
+                    numbers += Ref(num, sid, expected)
+                }
             }
         }
-        if (numbers.isEmpty()) return listOf(Season(currentNumber, current))
+        if (numbers.isEmpty()) {
+            if (inlineObjs.isEmpty()) return emptyList()
+            val currentNumber = seasonNumberOf(inlineObjs.firstOrNull()?.optString("s").orEmpty()) ?: 1
+            val sid = post.optString("nextPageSeason").ifBlank { id }
+            val eps = if (post.optInt("nextPageShow", 0) == 1) {
+                val full = runCatching { PrimeSite.episodes(id, sid) }.getOrDefault(emptyList())
+                parseEpisodes(if (full.isNotEmpty()) full else inlineObjs, currentNumber)
+            } else parseEpisodes(inlineObjs, currentNumber)
+            return listOf(Season(currentNumber, eps, sid, eps.size, complete = eps.isNotEmpty()))
+        }
 
-        val fetched = HashMap<Int, List<Episode>>()
-        if (current.isNotEmpty()) fetched[currentNumber] = current
-        val rest = numbers.filter { it.first != currentNumber }.take(12)
+        // Inline episodes belong to the season named by nextPageSeason (or s="S<n>").
+        val inlineHint = post.optString("nextPageSeason")
+        val currentNumber = numbers.firstOrNull { it.sid == inlineHint }?.num
+            ?: seasonNumberOf(inlineObjs.firstOrNull()?.optString("s").orEmpty())
+            ?: numbers.last().num
+        val inlineEps = parseEpisodes(inlineObjs, currentNumber)
+        val inlineComplete = inlineEps.isNotEmpty() &&
+            post.optInt("nextPageShow", 0) != 1 &&
+            (numbers.first { it.num == currentNumber }.expected == 0 ||
+                inlineEps.size >= numbers.first { it.num == currentNumber }.expected)
+
+        val fetched = java.util.concurrent.ConcurrentHashMap<Int, List<Episode>>()
+        val doneComplete = java.util.concurrent.ConcurrentHashMap<Int, Boolean>()
+        if (inlineEps.isNotEmpty()) {
+            fetched[currentNumber] = inlineEps
+            doneComplete[currentNumber] = inlineComplete
+        }
 
         coroutineScope {
-            val gate = Semaphore(3)
-            rest.map { (num, sid) ->
+            val gate = Semaphore(2)
+            numbers.map { ref ->
                 async(Dispatchers.IO) {
-                    gate.withPermit {
-                        val objs = runCatching { PrimeSite.episodes(id, sid) }.getOrDefault(emptyList())
-                        num to episodesOf(objs)
+                    if (ref.num == currentNumber && inlineComplete) return@async
+                    val list = gate.withPermit {
+                        runCatching { PrimeSite.episodes(id, ref.sid) }.getOrDefault(emptyList())
+                    }
+                    if (list.isNotEmpty()) {
+                        val eps = parseEpisodes(list, ref.num)
+                        fetched[ref.num] = eps
+                        doneComplete[ref.num] = ref.expected == 0 || eps.size >= ref.expected
                     }
                 }
             }.awaitAll()
-        }.forEach { (num, eps) -> fetched[num] = eps }
+        }
 
-        val ids = numbers.toMap()
-        return numbers.sortedBy { it.first }.map { (num, _) -> Season(num, fetched[num].orEmpty(), ids[num].orEmpty()) }
+        return numbers.sortedBy { it.num }.map { ref ->
+            val eps = fetched[ref.num].orEmpty()
+            Season(
+                number = ref.num,
+                episodes = eps,
+                id = ref.sid,
+                expectedCount = if (ref.expected > 0) ref.expected else eps.size,
+                complete = doneComplete[ref.num] ?: (eps.isNotEmpty() && ref.expected == 0),
+            )
+        }
     }
 
-    /** One episodes.php record list -> [Episode]s. */
-    private fun parseEpisodes(objs: List<JSONObject>): List<Episode> {
+    private fun seasonNumberOf(raw: String): Int? {
+        if (raw.isBlank()) return null
+        Regex("""Season\s*(\d+)""", RegexOption.IGNORE_CASE).find(raw)
+            ?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+        return Regex("""\d+""").find(raw)?.value?.toIntOrNull()
+    }
+
+    private fun cleanHtml(s: String): String = s
+        .replace("&#34;", "\"")
+        .replace("&#39;", "'")
+        .replace("&quot;", "\"")
+        .replace("&#038;", "&")
+        .replace("&amp;", "&")
+
+    /** One episodes.php record list -> [Episode]s owned by [seasonNumber]. */
+    private fun parseEpisodes(objs: List<JSONObject>, seasonNumber: Int): List<Episode> {
         val out = ArrayList<Episode>(objs.size)
         objs.forEachIndexed { i, o ->
             val epId = o.optString("id")
             if (epId.isBlank()) return@forEachIndexed
-            val epNo = o.optString("ep").filter { it.isDigit() }.toIntOrNull() ?: (i + 1)
-            val seasonNo = o.optString("s").filter { it.isDigit() }.toIntOrNull() ?: 1
+            val epNo = seasonNumberOf(o.optString("ep")) ?: (i + 1)
+            val info = o.optJSONArray("info")
+            val lastInfo = if (info != null && info.length() > 0) info.optString(info.length() - 1).orEmpty() else ""
+            val firstInfo = if (info != null && info.length() > 0) info.optString(0).orEmpty() else ""
             out += Episode(
-                season = seasonNo,
+                season = seasonNumber,
                 number = epNo,
-                title = o.optString("t").ifBlank { "Episode $epNo" },
-                minutes = parseDuration(o.optString("time")),
-                synopsis = o.optString("ep_desc"),
+                title = cleanHtml(o.optString("t").ifBlank { "Episode $epNo" }),
+                minutes = parseDuration(o.optString("time").ifBlank { lastInfo }),
+                synopsis = cleanHtml(o.optString("ep_desc")),
                 videoUrl = epId,
-                airDate = o.optString("r_date"),
+                airDate = o.optString("r_date").ifBlank {
+                    if (firstInfo.any { ch -> ch.isLetter() }) firstInfo else ""
+                },
             )
         }
-        return out
+        return out.sortedBy { it.number }
     }
 
     /**
-     * Fetches a season's episodes on demand when the details page only carried
-     * the latest one (older seasons can fail their first request under load).
+     * Fetches all pages of a season on demand and caches the result. Guarded per
+     * (title, season) so concurrent taps never fire duplicate requests, and
+     * partial seasons (fewer episodes than the season index reports) are topped up.
      */
-    suspend fun loadSeason(titleId: String, seasonNumber: Int): Title? = withContext(Dispatchers.IO) {
-        val known = cache[titleId] ?: return@withContext null
-        val season = known.seasons.firstOrNull { it.number == seasonNumber } ?: return@withContext known
-        if (season.episodes.isNotEmpty() || season.id.isBlank()) return@withContext known
-        val objs = runCatching { PrimeSite.episodes(titleId, season.id) }.getOrNull().orEmpty()
-        if (objs.isEmpty()) return@withContext known
-        val updated = known.copy(
-            seasons = known.seasons.map { s ->
-                if (s.number == seasonNumber) s.copy(episodes = parseEpisodes(objs)) else s
-            },
-        )
-        cache[titleId] = updated
-        updated
-    }
+    suspend fun loadSeason(titleId: String, seasonNumber: Int, force: Boolean = false): Title? =
+        withContext(Dispatchers.IO) {
+            val key = "$titleId|$seasonNumber"
+            seasonLock(titleId, seasonNumber).withLock {
+                val known = cache[titleId] ?: return@withLock null
+                val season = known.seasons.firstOrNull { it.number == seasonNumber } ?: return@withLock known
+                if (!force && season.complete && season.episodes.isNotEmpty()) return@withLock known
+
+                seasonLoading[key] = true
+                try {
+                    val sid = season.id.ifBlank { titleId }
+                    val objs = runCatching { PrimeSite.episodes(titleId, sid) }.getOrDefault(emptyList())
+                    if (objs.isEmpty()) return@withLock known
+                    val eps = parseEpisodes(objs, seasonNumber)
+                    val expected = if (season.expectedCount > 0) season.expectedCount else eps.size
+                    val updated = known.copy(
+                        seasons = known.seasons.map { s ->
+                            if (s.number == seasonNumber) {
+                                s.copy(
+                                    episodes = eps,
+                                    expectedCount = maxOf(expected, eps.size),
+                                    complete = eps.size >= expected,
+                                )
+                            } else s
+                        },
+                    )
+                    cache[titleId] = updated
+                    updated
+                } finally {
+                    seasonLoading[key] = false
+                }
+            }
+        }
 
     private fun parseDuration(label: String): Int {
         if (label.isBlank()) return 0

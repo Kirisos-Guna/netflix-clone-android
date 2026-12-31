@@ -26,6 +26,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyHorizontalGrid
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -1501,40 +1503,51 @@ private fun DetailActionItem(
     }
 }
 
-/** "More Like This" as the app's 3-column tile grid. */
+/**
+ * "More Like This" matched to the original JioHotstar app (measured live on
+ * in.startv.hotstar at 420 dpi, 1080x2400 — identical on two captures):
+ *  - a 2-row horizontally scrolling grid (rows = 2), not a static 3x3 square grid;
+ *  - poster tiles 332x437 px (126.67 x 166.5 dp, aspect ~0.76 portrait);
+ *  - 4 dp (11 px) horizontal and vertical gaps; 12 dp (32 px) left inset, no end
+ *    inset so the 4th column peeks 19 px at the right screen edge;
+ *  - 4 dp corner radius; 18 sp Bold heading at 14 dp start inset.
+ */
 @Composable
 private fun MoreLikeThis(title: String, items: List<HsTitle>, onOpen: (HsTitle) -> Unit) {
-    Text(
-        title,
-        color = Color.White,
-        fontSize = 20.sp,
-        fontWeight = FontWeight.Bold,
-        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 20.dp, bottom = 12.dp),
-    )
-    Column(
-        Modifier.fillMaxWidth().padding(horizontal = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        items.take(12).chunked(3).forEach { rowItems ->
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                rowItems.forEach { tile ->
-                    Box(
-                        Modifier.weight(1f).aspectRatio(0.95f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Color(0xFF15161A))
-                            .clickable { onOpen(tile) },
-                    ) {
-                        AsyncImage(
-                            model = tile.poster(),
-                            contentDescription = tile.title,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    }
+    Column(Modifier.fillMaxWidth()) {
+        Text(
+            title,
+            color = Color.White,
+            fontSize = 18.sp,
+            lineHeight = 24.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 16.dp, bottom = 7.5.dp),
+        )
+        LazyHorizontalGrid(
+            rows = GridCells.Fixed(2),
+            modifier = Modifier.fillMaxWidth().height(337.dp),
+            contentPadding = PaddingValues(start = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            items(items.size, key = { i -> items[i].id }) { i ->
+                val tile = items[i]
+                Box(
+                    Modifier.width(126.5.dp).height(166.5.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(ScreenBg)
+                        .clickable { onOpen(tile) },
+                ) {
+                    AsyncImage(
+                        model = tile.poster(),
+                        contentDescription = tile.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
                 }
-                repeat(3 - rowItems.size) { Spacer(Modifier.weight(1f)) }
             }
         }
+        Spacer(Modifier.height(12.dp))
     }
 }
 

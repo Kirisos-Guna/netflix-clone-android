@@ -16,9 +16,11 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -228,17 +230,23 @@ fun Poster(url: String, modifier: Modifier = Modifier, corner: Dp = 4.dp) {
     )
 }
 
+// Measured from the real Netflix app on the phone (SM-S921B, 1080 px @ 480 dpi
+// = 3 px/dp, 360 dp wide): every home-rail boxart is 302 x 423 px =
+// 100.67 x 141 dp (ratio 302/423), 4 dp corners, 12 dp rail inset, 6 dp gap.
+val NetflixPosterWidth = 100.67.dp
+val NetflixPosterAspect = 302f / 423f
+
 @Composable
-fun PosterCard(t: Title, width: Dp = 110.dp, onClick: () -> Unit) {
+fun PosterCard(t: Title, width: Dp = NetflixPosterWidth, showTop10Badge: Boolean = true, onClick: () -> Unit) {
     Box(
         Modifier
             .width(width)
-            .aspectRatio(2f / 3f)
+            .aspectRatio(NetflixPosterAspect)
             .clip(RoundedCornerShape(4.dp))
             .clickable(onClick = onClick),
     ) {
         Poster(t.poster, Modifier.fillMaxSize())
-        if (t.top10Rank != null && t.top10Rank <= 10) {
+        if (showTop10Badge && t.top10Rank != null && t.top10Rank <= 10) {
             Top10Badge(Modifier.align(Alignment.TopEnd))
         }
     }
@@ -259,37 +267,51 @@ fun Top10Badge(modifier: Modifier = Modifier) {
 
 @Composable
 fun Top10Card(t: Title, onClick: () -> Unit) {
-    Row(Modifier.height(165.dp).clickable(onClick = onClick), verticalAlignment = Alignment.Bottom) {
-        Box(
-            Modifier.width(if ((t.top10Rank ?: 0) >= 10) 92.dp else 62.dp).fillMaxHeight(),
-            contentAlignment = Alignment.BottomEnd,
-        ) {
+    // Real Top 10 rail (phone dump): 141 dp tall; poster 100.67 x 141 dp sits 35 dp
+    // into the cell for ranks 1-9 (52.67 dp for rank 10), with a 15.33 dp tail
+    // before the 6 dp rail gap. The white outlined numeral is ~61 dp tall, its
+    // baseline 2 dp above the poster bottom, and slips under the boxart edge.
+    // The real rail's boxart carries no red TOP 10 tag (that badge only shows
+    // on the regular rails).
+    val rank = t.top10Rank ?: 0
+    val numberWidth = if (rank >= 10) 52.67.dp else 35.dp
+    Row(Modifier.height(141.dp).clickable(onClick = onClick), verticalAlignment = Alignment.Bottom) {
+        Box(Modifier.width(numberWidth).fillMaxHeight(), contentAlignment = Alignment.BottomStart) {
             Text(
-                "${t.top10Rank}",
+                "$rank",
                 style = TextStyle(
-                    fontSize = 140.sp,
+                    fontSize = 85.sp,
                     fontWeight = FontWeight.Black,
-                    letterSpacing = (-10).sp,
-                    lineHeight = 140.sp,
-                    drawStyle = Stroke(width = 5f),
+                    letterSpacing = (-4).sp,
+                    lineHeight = 85.sp,
+                    drawStyle = Stroke(width = 3f),
                     fontFamily = com.netflix.app.ui.theme.AppFont,
                 ),
-                color = Color(0xFF9A9A9A),
-                modifier = Modifier.padding(end = 10.dp),
+                color = Color.White,
+                softWrap = false,
+                maxLines = 1,
+                overflow = TextOverflow.Visible,
+                modifier = Modifier
+                    .wrapContentWidth(align = Alignment.Start, unbounded = true)
+                    // Baseline sits ~84.3 dp below the line-box top at 85 sp; drop
+                    // the box 22.5 dp past the card bottom so the glyph bottoms
+                    // out 2 dp above the poster edge like the phone capture.
+                    .offset(y = 22.5.dp),
             )
         }
-        PosterCard(t, width = 110.dp, onClick = onClick)
+        PosterCard(t, showTop10Badge = false, onClick = onClick)
+        Spacer(Modifier.width(15.33.dp))
     }
 }
 
 @Composable
 fun ContinueCard(item: ContinueItem, onPlay: () -> Unit, onInfo: () -> Unit, onMore: () -> Unit = onInfo) {
     // Traced from the real Netflix phone capture (772 px → 360 dp):
-    // 100.7 dp card, 7 dp rail gap, art 216×304 px (0.71 ratio), 5 dp corners,
+    // 100.67 dp card, 6 dp rail gap, art 216×304 px (0.71 ratio), 5 dp corners,
     // footer #161616: 32 dp outlined info glyph + 1 dp #616161 divider + 3-dot
     // glyph; 4 dp rounded progress bar inset 6 dp with #979797 track.
     Column(
-        Modifier.width(101.dp).clip(RoundedCornerShape(5.dp)).background(Color(0xFF161616)),
+        Modifier.width(NetflixPosterWidth).clip(RoundedCornerShape(5.dp)).background(Color(0xFF161616)),
     ) {
         Box(Modifier.fillMaxWidth().aspectRatio(216f / 304f).clickable(onClick = onPlay)) {
             Poster(item.title.poster, Modifier.fillMaxSize(), 0.dp)
@@ -407,14 +429,14 @@ fun SectionHeader(text: String, modifier: Modifier = Modifier) {
     Text(
         text, color = Color.White, fontSize = 18.65.sp, lineHeight = 27.sp,
         fontWeight = FontWeight.Bold,
-        modifier = modifier.padding(start = 12.dp, end = 12.dp, top = 19.dp, bottom = 4.dp),
+        modifier = modifier.padding(start = 12.dp, end = 12.dp, top = 15.dp, bottom = 5.dp),
         maxLines = 2, overflow = TextOverflow.Ellipsis,
     )
 }
 
 @Composable
-fun PosterRow(items: List<Title>, width: Dp = 110.dp, onClick: (Title) -> Unit) {
-    LazyRow(contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+fun PosterRow(items: List<Title>, width: Dp = NetflixPosterWidth, onClick: (Title) -> Unit) {
+    LazyRow(contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         items(items, key = { it.id }) { PosterCard(it, width) { onClick(it) } }
     }
 }

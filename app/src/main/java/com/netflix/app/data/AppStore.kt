@@ -170,6 +170,26 @@ object AppStore {
         prefs?.edit { putString(key("lastplay", profileId), obj.toString()) }
     }
 
+    /** titleId → season number of the episode the watch mark belongs to. */
+    fun lastSeason(profileId: String): Map<String, Int> {
+        val raw = prefs?.getString(key("lastseason", profileId), null) ?: return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            buildMap {
+                obj.keys().forEach { id ->
+                    val s = obj.optInt(id, 0)
+                    if (s > 0) put(id, s)
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    fun setLastSeason(profileId: String, values: Map<String, Int>) {
+        val obj = JSONObject()
+        values.forEach { (id, s) -> obj.put(id, s) }
+        prefs?.edit { putString(key("lastseason", profileId), obj.toString()) }
+    }
+
     /** Wipes a profile's library. */
     fun clear(profileId: String) {
         prefs?.edit {
@@ -177,6 +197,7 @@ object AppStore {
             remove(key("liked", profileId))
             remove(key("progress", profileId))
             remove(key("lastplay", profileId))
+            remove(key("lastseason", profileId))
         }
     }
 }

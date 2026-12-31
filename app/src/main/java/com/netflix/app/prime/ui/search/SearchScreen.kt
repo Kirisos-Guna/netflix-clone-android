@@ -154,7 +154,11 @@ private fun ResultRow(t: Title, onClick: () -> Unit) {
         Spacer(Modifier.width(12.dp))
         Column {
             Text(t.name, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-            Text("${t.year} · ${t.durationLabel}", color = SB.TextDim, fontSize = 13.sp)
+            Text(
+                listOfNotNull(t.year.takeIf { it > 0 }?.toString(), t.durationLabel.takeIf { it.isNotBlank() })
+                    .joinToString(" · "),
+                color = SB.TextDim, fontSize = 13.sp,
+            )
             Text(t.genres.joinToString(" · "), color = SB.TextDim, fontSize = 13.sp)
         }
     }

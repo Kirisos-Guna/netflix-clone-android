@@ -629,6 +629,31 @@ object NfIcons {
             lineTo(5.80f, 7.88f); close();
         }
     }
+    /**
+     * Hold-to-speed-up mark shown beside "1.5x" at the top centre of the real
+     * player while a press-hold is active: two solid right-pointing triangles
+     * with rounded corners, 44 x 34 px = 14.67 x 11.33 dp ink at 3 px/dp
+     * (each triangle 8 dp wide, the second shifted 6.67 dp, 1 dp corner
+     * radius). Ink sits in the 24 unit box at x 4.67..19.34, y 6.33..17.67 so
+     * rendering the 24 dp vector lands the measured ink bounds.
+     */
+    val NfHoldForward: ImageVector = nfVec("NfHoldForward") {
+        val top = 5.96f
+        val bot = 18.04f
+        val mid = 12f
+        fun tri(tX: Float): PathBuilder.() -> Unit = {
+            val ax = tX + 8f
+            moveTo(tX, top + 1f)
+            quadTo(tX, top, tX + 0.82f, top + 0.58f)
+            lineTo(ax - 0.82f, mid - 0.58f)
+            quadTo(ax, mid, ax - 0.82f, mid + 0.58f)
+            lineTo(tX + 0.82f, bot - 0.58f)
+            quadTo(tX, bot, tX, bot - 1f)
+            close()
+        }
+        nfTraced(tri(4.67f))
+        nfTraced(tri(11.34f))
+    }
 }
 
 private fun nfVec(name: String, build: ImageVector.Builder.() -> Unit): ImageVector =

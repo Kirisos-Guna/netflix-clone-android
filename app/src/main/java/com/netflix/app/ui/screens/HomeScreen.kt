@@ -371,6 +371,9 @@ private fun HomeScreenBody(nav: Nav, filter: TitleType? = null, genre: String? =
                     Column {
                         Spacer(Modifier.statusBarsPadding().height(120.dp))
                         HeroCard(liveHero ?: hero, nav)
+                        // Real phone dump: hero bottom → first rail title 19 dp
+                        // (SectionHeader adds 15 dp, this spacer restores the 4 dp).
+                        Spacer(Modifier.height(4.dp))
                     }
                 }
                 items(rows, key = { it.title }) { row ->
@@ -382,7 +385,7 @@ private fun HomeScreenBody(nav: Nav, filter: TitleType? = null, genre: String? =
                                 Spacer(Modifier.height(5.dp))
                                 LazyRow(
                                     contentPadding = PaddingValues(horizontal = 12.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     items(cw, key = { it.title.id }) { item ->
                                         ContinueCard(item, { nav.play(item.title.id) }, { nav.detail(item.title.id) }, onMore = { cwSheet = item.title })
@@ -393,15 +396,15 @@ private fun HomeScreenBody(nav: Nav, filter: TitleType? = null, genre: String? =
                         RowStyle.TOP10 -> {
                             SectionHeader(row.title)
                             LazyRow(
-                                contentPadding = PaddingValues(start = 0.dp, end = 12.dp),
-                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 items(row.items, key = { it.id }) { item -> Top10Card(item) { nav.detail(item.id) } }
                             }
                         }
                         RowStyle.LARGE -> {
                             SectionHeader(row.title)
-                            PosterRow(row.items, width = 150.dp) { nav.detail(it.id) }
+                            PosterRow(row.items) { nav.detail(it.id) }
                         }
                         RowStyle.POSTER -> {
                             SectionHeader(row.title)

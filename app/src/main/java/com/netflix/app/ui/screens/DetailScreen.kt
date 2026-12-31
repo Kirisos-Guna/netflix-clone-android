@@ -56,6 +56,7 @@ import com.netflix.app.data.DownloadMeta
 import com.netflix.app.data.OfflineDownloads
 import com.netflix.app.data.Episode
 import com.netflix.app.data.Repository
+import com.netflix.app.data.Season
 import com.netflix.app.data.Title
 import com.netflix.app.data.TitleType
 import com.netflix.app.ui.Nav
@@ -122,11 +123,54 @@ private fun DetailScreenBody(id: String, nav: Nav, autoDownload: Boolean = false
             .onSuccess { t ->
                 title = t
                 if (t.type == TitleType.SERIES) {
-                    val first = t.seasons.firstOrNull { it.number == t.defaultSeason }
-                        ?: t.seasons.firstOrNull()
-                    if (first != null) {
-                        season = first.number
-                        episodes = first.episodes
+                    // Original Netflix series detail: open on the season of the
+                    // episode being watched (Resume S1:E1 → Season 1, even when
+                    // the site marks Season 3 as its default); with no watch mark,
+                    // start from Season 1 — never the site's latest season.
+                    val ordered = t.seasons.sortedBy { it.number }
+                    val resumeId = AppState.resumePlayId(t.id)
+                    var chosen: Season? = null
+                    var chosenEps: List<Episode> = emptyList()
+                    if (resumeId != null) {
+                        val loaded = ordered.firstOrNull { s -> s.episodes.any { it.id == resumeId } }
+                        if (loaded != null) {
+                            chosen = loaded
+                            chosenEps = loaded.episodes
+                        } else {
+                            val remembered = AppState.seasonOf(t.id)
+                            for (s in ordered.sortedBy { if (it.number == remembered) 0 else 1 }) {
+                                val eps = if (s.episodes.isNotEmpty()) {
+                                    s.episodes
+                                } else {
+                                    runCatchingCancellable { Repository.seasonEpisodes(t.id, s.id) }
+                                        .getOrNull().orEmpty()
+                                }
+                                if (eps.any { it.id == resumeId }) {
+                                    chosen = s
+                                    chosenEps = eps
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if (chosen == null) {
+                        val first = ordered.firstOrNull()
+                        val eps = when {
+                            first == null -> emptyList()
+                            first.episodes.isNotEmpty() -> first.episodes
+                            else -> runCatchingCancellable { Repository.seasonEpisodes(t.id, first.id) }
+                                .getOrNull().orEmpty()
+                        }
+                        chosen = first
+                        chosenEps = eps
+                    }
+                    if (chosen != null) {
+                        // seasonEpisodes parks the fetched list in the cache copy;
+                        // point the local title at it so the season effect below
+                        // sees the episodes and keeps them (no loading flash).
+                        title = Repository.byId(t.id) ?: t
+                        season = chosen.number
+                        episodes = chosenEps
                         tab = DetailTab.EPISODES
                     } else {
                         tab = DetailTab.MORE
@@ -490,6 +534,8 @@ private fun DetailScreenBody(id: String, nav: Nav, autoDownload: Boolean = false
         }
     }
 
+    val statusTopDp = with(LocalDensity.current) { WindowInsets.statusBars.getTop(this).toDp() }
+
     Box(
         Modifier.fillMaxSize().background(Color.Black)
             .onGloballyPositioned {
@@ -497,10 +543,15 @@ private fun DetailScreenBody(id: String, nav: Nav, autoDownload: Boolean = false
                 rootHeightPx = it.size.height
             },
     ) {
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 110.dp)) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            // Real detail layout: the 16:9 hero starts under the fixed bar
+            // (status inset + 52 dp = 86.3 dp on the phone, video top at 259 px).
+            contentPadding = PaddingValues(top = statusTopDp + 52.dp, bottom = 110.dp),
+        ) {
             item {
                 Box(
-                    Modifier.fillMaxWidth().statusBarsPadding().aspectRatio(16f / 9f)
+                    Modifier.fillMaxWidth().aspectRatio(16f / 9f)
                         .clickable { nav.play(t.id, resumeEpisode) },
                 ) {
                     Poster(t.backdrop, Modifier.fillMaxSize(), 0.dp)
@@ -510,9 +561,6 @@ private fun DetailScreenBody(id: String, nav: Nav, autoDownload: Boolean = false
                             .background(Color.Black.copy(alpha = 0.22f)).border(2.dp, Color.White, CircleShape),
                         contentAlignment = Alignment.Center,
                     ) { Icon(NfIcons.NfPlaySmall, null, tint = Color.White, modifier = Modifier.size(34.dp)) }
-                    if (progress != null) {
-                        Box(Modifier.align(Alignment.BottomStart).fillMaxWidth(progress).height(3.dp).background(FxColors.Red))
-                    }
                 }
             }
             item {
@@ -764,7 +812,13 @@ private fun DetailScreenBody(id: String, nav: Nav, autoDownload: Boolean = false
                         val rowWaiting = pendingThis || (rowStatus != null && !rowCompleted && !rowFailed &&
                             (rowRaw?.state == Download.STATE_QUEUED || (rowPaused && rowPercent <= 0)))
                         val rowDownloading = rowStatus != null && !rowCompleted && !rowFailed && !rowPaused && !rowWaiting
-                        Column(Modifier.fillMaxWidth().clickable { nav.play(t.id, e.id) }) {
+                        Column(Modifier.fillMaxWidth().clickable {
+                            // Remember which season this episode belongs to so the
+                            // player's season walk and the next detail open follow
+                            // it even if a season fetch fails mid-session.
+                            AppState.rememberSeason(t.id, season)
+                            nav.play(t.id, e.id)
+                        }) {
                             Row(
                                 Modifier.fillMaxWidth().height(80.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -779,6 +833,27 @@ private fun DetailScreenBody(id: String, nav: Nav, autoDownload: Boolean = false
                                             .background(Color.Black.copy(alpha = 0.5f)).border(1.dp, Color.White, CircleShape),
                                         contentAlignment = Alignment.Center,
                                     ) { Icon(AppIcons.Play, null, tint = Color.White, modifier = Modifier.size(20.dp)) }
+                                    // Real Netflix episode row: the partially watched
+                                    // episode carries the red progress bar on the
+                                    // bottom edge of its still — 2 dp tall, red
+                                    // #E50914 over the #2A2A2A track, full still width.
+                                    val epFraction = if (AppState.resumePlayId(t.id) == e.id) {
+                                        AppState.progress[t.id]
+                                    } else null
+                                    if (epFraction != null && epFraction > 0f) {
+                                        Box(
+                                            Modifier.align(Alignment.BottomCenter)
+                                                .fillMaxWidth().height(2.dp)
+                                                .background(Color(0xFF2A2A2A)),
+                                        ) {
+                                            Box(
+                                                Modifier
+                                                    .fillMaxWidth(epFraction.coerceIn(0f, 1f))
+                                                    .fillMaxHeight()
+                                                    .background(FxColors.Red),
+                                            )
+                                        }
+                                    }
                                 }
                                 Spacer(Modifier.width(12.dp))
                                 Column(Modifier.weight(1f)) {
@@ -932,14 +1007,26 @@ private fun DetailScreenBody(id: String, nav: Nav, autoDownload: Boolean = false
             }
         }
 
-        Row(Modifier.align(Alignment.TopStart).statusBarsPadding().padding(10.dp)) {
-            CircleIcon(AppIcons.Back, "Back") { nav.back() }
-        }
-        Row(Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(10.dp)) {
-            Box(
-                Modifier.size(38.dp).clip(CircleShape).background(Color(0xCC2A2A2A)).clickable {},
-                contentAlignment = Alignment.Center,
-            ) { NfDetailCastGlyph(Modifier.size(width = 15.dp, height = 12.8.dp)) }
+        // Real detail top (measured on the phone): an opaque black bar, status
+        // inset + 52 dp, fixed over the page at all times — the page is clipped
+        // under its bottom edge (86.3 dp) while scrolling. Flat white icons, no
+        // scrim: back ink 16 dp centred 32 dp from the left, cast ink 20 x 16 dp
+        // centred 24 dp from the right, both centred in the 52 dp band.
+        Box(
+            Modifier.align(Alignment.TopStart).fillMaxWidth().background(Color.Black).noRippleClick { },
+        ) {
+            Box(Modifier.fillMaxWidth().statusBarsPadding().height(52.dp)) {
+                Box(
+                    Modifier.align(Alignment.CenterStart).padding(start = 10.dp)
+                        .size(44.dp).clip(CircleShape).clickable { nav.back() },
+                    contentAlignment = Alignment.Center,
+                ) { Icon(AppIcons.NfBack, "Back", tint = Color.White, modifier = Modifier.size(24.dp)) }
+                Box(
+                    Modifier.align(Alignment.CenterEnd).padding(end = 2.dp)
+                        .size(44.dp).clip(CircleShape).clickable {},
+                    contentAlignment = Alignment.Center,
+                ) { Icon(AppIcons.NfCast, "Cast", tint = Color.White, modifier = Modifier.size(24.dp)) }
+            }
         }
 
         if (downloadMenuOpen) {
@@ -1391,57 +1478,6 @@ fun WideButton(text: String, icon: ImageVector, bg: Color, fg: Color, onClick: (
         Icon(icon, null, tint = fg, modifier = Modifier.size(28.dp))
         Spacer(Modifier.width(8.dp))
         Text(text, color = fg, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-    }
-}
-
-@Composable
-fun CircleIcon(icon: ImageVector, label: String? = null, onClick: () -> Unit) {
-    Box(
-        Modifier.size(38.dp).clip(CircleShape).background(Color(0xCC2A2A2A)).clickable(onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) { Icon(icon, label, tint = Color.White, modifier = Modifier.size(20.dp)) }
-}
-
-/**
- * Real Netflix detail-page cast mark, traced from the phone capture (27 x 23 px
- * ink at 648 px width): rounded screen outline whose lower-left corner opens
- * into one quarter wave plus the solid corner dot — one wave, not the two-wave
- * generic glyph. Draws in a 27 x 23 unit box scaled uniformly.
- */
-@Composable
-private fun NfDetailCastGlyph(modifier: Modifier = Modifier) {
-    Canvas(modifier) {
-        val s = minOf(size.width / 27f, size.height / 23f)
-        val ox = (size.width - 27f * s) / 2f
-        val oy = (size.height - 23f * s) / 2f
-        val stroke = 3f * s
-        val left = ox + 1.5f * s
-        val top = oy + 1.5f * s
-        val right = ox + 25.5f * s
-        val bottom = oy + 21.5f * s
-        val cr = 3f * s
-        val waveR = 8.1f * s
-        val outline = Path().apply {
-            moveTo(left, bottom - waveR)
-            lineTo(left, top + cr)
-            arcTo(Rect(left, top, left + 2 * cr, top + 2 * cr), 180f, 90f, false)
-            lineTo(right - cr, top)
-            arcTo(Rect(right - 2 * cr, top, right, top + 2 * cr), 270f, 90f, false)
-            lineTo(right, bottom - cr)
-            arcTo(Rect(right - 2 * cr, bottom - 2 * cr, right, bottom), 0f, 90f, false)
-            lineTo(ox + 13.5f * s, bottom)
-        }
-        drawPath(outline, Color.White, style = Stroke(stroke, cap = StrokeCap.Round, join = StrokeJoin.Round))
-        drawArc(
-            color = Color.White,
-            startAngle = 270f,
-            sweepAngle = 90f,
-            useCenter = false,
-            topLeft = Offset(left - waveR, bottom - waveR),
-            size = Size(waveR * 2f, waveR * 2f),
-            style = Stroke(stroke, cap = StrokeCap.Round),
-        )
-        drawCircle(Color.White, radius = 3.1f * s, center = Offset(ox + 2.7f * s, oy + 19.6f * s))
     }
 }
 

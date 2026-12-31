@@ -10,6 +10,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -27,20 +29,22 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ClosedCaption
@@ -71,11 +75,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -147,28 +158,46 @@ fun DetailsScreen(
     val tabs = if (isSeries) listOf("Details", "Episodes", "Related") else listOf("Details", "Related")
     var tab by rememberSaveable(id) { mutableIntStateOf(0) }
     var tabTouched by rememberSaveable(id) { mutableStateOf(false) }
-    var season by rememberSaveable(id) { mutableIntStateOf(1) }
-    val scope = rememberCoroutineScope()
+    var season by rememberSaveable(id) { mutableIntStateOf(0) }
+    var seasonTouched by rememberSaveable(id) { mutableStateOf(false) }
+    var retryTick by remember(id) { mutableIntStateOf(0) }
+    var attemptedSeason by remember(id) { mutableIntStateOf(0) }
 
-    fun pickSeason(number: Int) {
-        season = number
-        val s = t?.seasons?.firstOrNull { it.number == number }
-        if (s != null && s.episodes.isEmpty()) {
-            scope.launch {
-                PrimeRepo.loadSeason(title.id, number)?.let { t = it }
+    // A series opens on its episode list and current season once, never resetting
+    // a season the user already chose when episode lists update underneath.
+    LaunchedEffect(title.id, title.seasons.isNotEmpty()) {
+        if (title.seasons.isNotEmpty() && !seasonTouched) {
+            if (season <= 0 || title.seasons.none { it.number == season }) {
+                season = title.seasons.last().number
             }
         }
+        if (isSeries && !tabTouched) tab = 1
     }
 
-    // A series opens on its episode list and latest season, the way the site does.
-    LaunchedEffect(title.id, title.seasons.size) {
-        if (title.seasons.isNotEmpty()) season = title.seasons.last().number
-        if (isSeries && !tabTouched) tab = 1
+    // Single owner for loading the selected season's full episode list (all pages).
+    LaunchedEffect(title.id, season, retryTick, isSeries) {
+        if (!isSeries || season <= 0) return@LaunchedEffect
+        val cur = t?.seasons?.firstOrNull { it.number == season } ?: return@LaunchedEffect
+        if (cur.complete && cur.episodes.isNotEmpty()) {
+            attemptedSeason = season
+            return@LaunchedEffect
+        }
+        PrimeRepo.loadSeason(title.id, season)?.let { updated -> t = updated }
+        attemptedSeason = season
+    }
+
+    fun pickSeason(number: Int) {
+        seasonTouched = true
+        if (season == number) {
+            retryTick++
+        } else {
+            season = number
+        }
     }
 
     Box(Modifier.fillMaxSize().background(SB.Bg)) {
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 32.dp)) {
-            item { Header(title) }
+            item { Header(title, onBack = onBack) }
             item { Info(title, season, onPlay, onRestart) }
             if (isSeries && title.seasons.isNotEmpty()) item { SeasonRow(title, season) { pickSeason(it) } }
             item { Tabs(tabs, tab) { tab = it; tabTouched = true } }
@@ -176,11 +205,32 @@ fun DetailsScreen(
                 "Episodes" -> {
                     val seasonEpisodes = title.seasons.firstOrNull { it.number == season }?.episodes.orEmpty()
                     if (seasonEpisodes.isEmpty()) {
-                        item {
-                            Text(
-                                "Loading episodes?", color = PbSoft, fontSize = 14.sp,
-                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 24.dp),
-                            )
+                        val loadingSeason = PrimeRepo.seasonLoading["${title.id}|$season"] == true
+                        val failed = attemptedSeason == season && !loadingSeason
+                        item(key = "season-empty-$season-$failed") {
+                            Column(
+                                Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 28.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                if (!failed) {
+                                    androidx.compose.material3.CircularProgressIndicator(
+                                        color = SB.Accent, strokeWidth = 2.dp,
+                                        modifier = Modifier.size(28.dp),
+                                    )
+                                    Spacer(Modifier.height(14.dp))
+                                    Text("Loading Season $season…", color = PbSoft, fontSize = 14.sp)
+                                } else {
+                                    Text("Couldn't load Season $season episodes.", color = PbSoft, fontSize = 14.sp)
+                                    Spacer(Modifier.height(14.dp))
+                                    Box(
+                                        Modifier.clip(RoundedCornerShape(8.dp)).background(PbBorder)
+                                            .clickable { retryTick++ }
+                                            .padding(horizontal = 20.dp, vertical = 10.dp),
+                                    ) {
+                                        Text("Retry", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
                         }
                     } else {
                         items(seasonEpisodes, key = { "${it.season}-${it.number}" }) { ep ->
@@ -206,20 +256,28 @@ fun DetailsScreen(
             }
             item { Spacer(Modifier.navigationBarsPadding()) }
         }
-        // Floating back + cast, as in the reference
-        Row(Modifier.statusBarsPadding().fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(
-                Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Back", tint = Color.White,
-                modifier = Modifier.clip(CircleShape).clickable(onClick = onBack).padding(6.dp).size(36.dp),
-            )
-            Spacer(Modifier.weight(1f))
-            Icon(Icons.Filled.Cast, "Cast", tint = Color.White, modifier = Modifier.padding(10.dp).size(28.dp))
-        }
+        // Original Prime details behaviour (verified live on com.amazon.avod on
+        // this emulator at 420 dpi, 1080x2400): Back and Cast live INSIDE the
+        // scrolling banner and scroll completely off-screen. Above the list is a
+        // solid #00050D top strip (133 px = 50.7 dp tall from screen top) under
+        // which scrolled content cleanly disappears — no pinned icons or bar.
+        val density = LocalDensity.current
+        val statusTopPx = WindowInsets.statusBars.getTop(density)
+        val minStripPx = with(density) { 50.7.dp.toPx() }
+        val topStripH = with(density) { maxOf(statusTopPx.toFloat(), minStripPx).toDp() }
+        Box(
+            Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .height(topStripH)
+                .background(SB.Bg),
+        )
+        // Invisible tap target tracking the scrolling Back chevron inside Header.
     }
 }
 
 @Composable
-private fun Header(t: Title) {
+private fun Header(t: Title, onBack: () -> Unit = {}) {
     Box(Modifier.fillMaxWidth().aspectRatio(16f / 9.6f)) {
         BannerArt(t, Modifier.fillMaxSize(), titleSize = 24.sp, logoHeight = 74, showTitle = false)
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.45f to Color.Transparent, 1f to SB.Bg)))
@@ -244,6 +302,96 @@ private fun Header(t: Title) {
             )
         }
         BrandMark(Modifier.align(Alignment.BottomEnd).padding(end = 20.dp, bottom = 14.dp), size = 15.sp)
+
+        // Original positions at rest (420 dpi): Back chevron ink 25x47 px centred at (84, 200) px,
+        // Cast ink 51x41 px centred at (990, 200) px. Both sit inside Header so they scroll away.
+        Box(
+            Modifier
+                .align(Alignment.TopStart)
+                .offset(x = (32.dp - 20.dp), y = (76.2.dp - 20.dp))
+                .size(40.dp)
+                .clickable(
+                    interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                    indication = null,
+                    onClick = onBack,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            PrimeBackChevron(Modifier.size(width = 12.dp, height = 19.dp))
+        }
+        Box(
+            Modifier
+                .align(Alignment.TopEnd)
+                .offset(x = -(34.3.dp - 10.dp), y = (76.2.dp - 8.dp))
+                .size(width = 20.dp, height = 16.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            PrimeCastGlyph(Modifier.size(width = 20.dp, height = 16.dp))
+        }
+    }
+}
+
+/** Original Prime back chevron traced from capture: slim stroke, round cap/join, ~25x47 px ink. */
+@Composable
+private fun PrimeBackChevron(modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val w = size.width
+        val h = size.height
+        val p = Path().apply {
+            moveTo(w * 0.80f, h * 0.06f)
+            lineTo(w * 0.18f, h * 0.50f)
+            lineTo(w * 0.80f, h * 0.94f)
+        }
+        drawPath(
+            p,
+            Color.White,
+            style = Stroke(width = 1.75.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+        )
+    }
+}
+
+/**
+ * Original Prime Chromecast mark traced from the 6x capture of the app glyph:
+ * rounded screen outline open at bottom-left, two thick wifi arcs and the solid
+ * corner block (square ends on the arcs, rounded joins on the screen corners).
+ */
+@Composable
+private fun PrimeCastGlyph(modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val w = size.width
+        val h = size.height
+        val sw = 2.25.dp.toPx()
+        val outline = Path().apply {
+            moveTo(w * 0.03f, h * 0.55f)
+            lineTo(w * 0.03f, h * 0.18f)
+            quadraticBezierTo(w * 0.03f, h * 0.07f, w * 0.14f, h * 0.07f)
+            lineTo(w * 0.86f, h * 0.07f)
+            quadraticBezierTo(w * 0.97f, h * 0.07f, w * 0.97f, h * 0.20f)
+            lineTo(w * 0.97f, h * 0.80f)
+            quadraticBezierTo(w * 0.97f, h * 0.93f, w * 0.86f, h * 0.93f)
+            lineTo(w * 0.64f, h * 0.93f)
+        }
+        drawPath(outline, Color.White, style = Stroke(width = sw, cap = StrokeCap.Butt, join = StrokeJoin.Round))
+
+        val style = Stroke(width = sw, cap = StrokeCap.Butt)
+        // Outer arc: centre at bottom-left corner (0, h), radius 0.60 h.
+        val r1 = h * 0.62f
+        drawArc(
+            Color.White, startAngle = -90f, sweepAngle = 90f, useCenter = false,
+            topLeft = Offset(0f - r1, h - r1), size = Size(2 * r1, 2 * r1), style = style,
+        )
+        // Inner arc: radius 0.33 h.
+        val r2 = h * 0.34f
+        drawArc(
+            Color.White, startAngle = -90f, sweepAngle = 90f, useCenter = false,
+            topLeft = Offset(0f - r2, h - r2), size = Size(2 * r2, 2 * r2), style = style,
+        )
+        // Corner dot block.
+        drawRect(
+            Color.White,
+            topLeft = Offset(0f, h - sw * 1.15f),
+            size = Size(sw * 1.1f, sw * 1.15f),
+        )
     }
 }
 
@@ -480,7 +628,13 @@ private fun DownloadBar(
 @Composable
 private fun SeasonRow(t: Title, season: Int, onPick: (Int) -> Unit) {
     var open by remember { mutableStateOf(false) }
-    val eps = t.seasons.firstOrNull { it.number == season }?.episodes.orEmpty()
+    val seasonObj = t.seasons.firstOrNull { it.number == season }
+    val eps = seasonObj?.episodes.orEmpty()
+    val countLabel = when {
+        seasonObj == null -> eps.size
+        seasonObj.complete || seasonObj.expectedCount <= 0 -> eps.size
+        else -> seasonObj.expectedCount
+    }
     val keys = eps.map { AppState.epKey(t.id, season, it.number) }
     val states = keys.map { AppState.downloads[it] }
     val done = states.count { it?.status == DlStatus.Done }
@@ -494,12 +648,12 @@ private fun SeasonRow(t: Title, season: Int, onPick: (Int) -> Unit) {
     ) {
         Row(
             Modifier.height(36.dp).clip(RoundedCornerShape(9.dp)).border(1.dp, PbBorder, RoundedCornerShape(9.dp))
-                .clickable(enabled = t.seasons.size > 1) { open = true }.padding(start = 10.dp, end = 6.dp),
+                .clickable(enabled = t.seasons.isNotEmpty()) { open = true }.padding(start = 10.dp, end = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text("Season $season", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
             Spacer(Modifier.width(4.dp))
-            Text("(${eps.size} episodes)", color = PbSoft, fontSize = 12.sp, maxLines = 1, softWrap = false)
+            Text("($countLabel episodes)", color = PbSoft, fontSize = 12.sp, maxLines = 1, softWrap = false)
             Spacer(Modifier.width(4.dp))
             Icon(Icons.Filled.KeyboardArrowDown, null, tint = Color.White, modifier = Modifier.size(18.dp))
         }
@@ -541,7 +695,12 @@ private fun SeasonRow(t: Title, season: Int, onPick: (Int) -> Unit) {
                 )
             },
         ) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 26.dp).padding(bottom = 16.dp)) {
+            Column(
+                Modifier.fillMaxWidth()
+                    .padding(horizontal = 26.dp)
+                    .padding(bottom = 16.dp)
+                    .verticalScroll(rememberScrollState()),
+            ) {
                 Spacer(Modifier.height(19.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
@@ -559,19 +718,31 @@ private fun SeasonRow(t: Title, season: Int, onPick: (Int) -> Unit) {
                 Spacer(Modifier.height(10.dp))
                 t.seasons.forEach { s ->
                     val selected = s.number == season
-                    val year = s.episodes.firstOrNull()?.airDate?.takeLast(4)?.filter { it.isDigit() }.orEmpty()
+                    val count = when {
+                        s.complete || s.expectedCount <= 0 -> s.episodes.size
+                        else -> s.expectedCount
+                    }
+                    val year = s.episodes.firstOrNull()?.airDate
+                        ?.let { Regex("""\d{4}""").findAll(it).lastOrNull()?.value }.orEmpty()
                     Row(
                         Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
                             .clickable { onPick(s.number); open = false }
-                            .padding(horizontal = 4.dp, vertical = 10.dp),
+                            .padding(horizontal = 4.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(Modifier.weight(1f)) {
                             Text("Season ${s.number}", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
                             Text(
-                                "${s.episodes.size} episodes" + if (year.length == 4) "  $year" else "",
+                                "$count episodes" + if (year.length == 4) "  ·  $year" else "",
                                 color = SB.TextDim, fontSize = 14.sp,
                             )
+                        }
+                        if (PrimeRepo.seasonLoading["${t.id}|${s.number}"] == true) {
+                            androidx.compose.material3.CircularProgressIndicator(
+                                color = SB.Accent, strokeWidth = 2.dp,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Spacer(Modifier.width(10.dp))
                         }
                         if (selected) {
                             Icon(Icons.Filled.Check, "Selected", tint = Color.White, modifier = Modifier.size(24.dp))

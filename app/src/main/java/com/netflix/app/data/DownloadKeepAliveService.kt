@@ -34,10 +34,19 @@ class DownloadKeepAliveService : Service() {
                 enableVibration(false)
             },
         )
+        val open = android.app.PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, com.netflix.app.MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
+        )
         val notification: Notification = Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle("Downloading")
-            .setContentText("Keeping downloads at full speed")
+            .setContentText("Downloads continue in the background")
+            .setContentIntent(open)
+            .setShowWhen(false)
             .setOngoing(true)
             .build()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -47,7 +56,17 @@ class DownloadKeepAliveService : Service() {
         }
     }
 
+    /**
+     * START_STICKY: if the system kills the process while downloads are active,
+     * it re-creates this service; Application.onCreate runs OfflineDownloads.init
+     * first, which resumes the queued downloads from Media3's persisted index.
+     */
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Swiping the app out of recents must not stop an active download:
+        // keep the foreground service (and so the process) alive.
+    }
 
     override fun onDestroy() {
         wakeLock?.let { if (it.isHeld) it.release() }

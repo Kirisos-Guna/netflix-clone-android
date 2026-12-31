@@ -1,7 +1,11 @@
 package com.netflix.app.data
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
 import android.webkit.CookieManager
+import android.webkit.WebView
 import androidx.annotation.OptIn
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.media3.common.C
@@ -21,7 +25,9 @@ import androidx.media3.exoplayer.offline.Download
 import androidx.media3.exoplayer.offline.DownloadHelper
 import androidx.media3.exoplayer.offline.DownloadManager
 import java.io.File
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * Offline downloads, backed by Media3's cache + download database.
@@ -36,6 +42,8 @@ import java.util.concurrent.Executors
 object OfflineDownloads {
 
     private const val CACHE_DIR = "downloads"
+    private const val TAG = "OfflineDownloads"
+    private const val COOKIE_TTL_MS = 5 * 60 * 1000L
 
     @Volatile
     private var initialized = false
@@ -51,12 +59,86 @@ object OfflineDownloads {
     private lateinit var manager: DownloadManager
 
     /**
-     * Cookie snapshot primed when a download is queued. Resolving the WebView
-     * cookie on every HLS manifest/segment request costs a IPC round-trip per
-     * segment (~2,500 requests for a feature), so reuse one snapshot instead.
+     * Cookie snapshot reused across HLS manifest/segment requests (one IPC
+     * round-trip per segment would be ~2,500 reads for a feature). Re-read when
+     * blank or older than COOKIE_TTL_MS so a cold start or rotated session
+     * cookie never leaves the downloader sending requests without a Cookie.
      */
     @Volatile
     private var sessionCookie: String = ""
+    @Volatile
+    private var sessionCookieAt: Long = 0L
+    @Volatile
+    private var cookieStoreWarm: Boolean = false
+
+    /**
+     * Origin of the live site player host (the site rotates net52.cc -> net89.cc
+     * -> net90.cc). The master playlist on that host answers 404 unless Referer
+     * is that same host's origin, and the CDN playlists below it accept any
+     * live site host — so a request to a netNN.cc host uses its own origin and
+     * remembers it for the CDN requests that follow.
+     */
+    @Volatile
+    private var liveSiteOrigin: String = ""
+
+    private fun refererFor(url: String): String {
+        val origin = NetMirrorApi.siteOriginOf(url)
+        if (origin != null) {
+            liveSiteOrigin = origin
+            return origin
+        }
+        return liveSiteOrigin.ifBlank { NetMirrorApi.REFERER }
+    }
+
+    /**
+     * CookieManager only exposes the persisted site cookies once a WebView
+     * provider exists in the process (see NfHome.warmProvider). On a cold start
+     * the download manager resumes before any screen has created a WebView, so
+     * the first manifest/segment request left without Cookie → CDN 403 →
+     * Media3 burned its 5 retries in ~10 s and marked the download FAILED.
+     * Warm the provider once per process before a cookie is read.
+     */
+    private fun warmCookieStore() {
+        if (cookieStoreWarm) return
+        val create = Runnable {
+            runCatching { WebView(appContext).destroy() }
+            cookieStoreWarm = true
+            val site = runCatching { CookieManager.getInstance().getCookie(NetMirrorSession.SITE_HOME) }.getOrNull()
+            Log.i(TAG, "cookie store warmed (site cookie ${if (site.isNullOrBlank()) "missing" else "present"})")
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            create.run()
+        } else {
+            val done = CountDownLatch(1)
+            Handler(Looper.getMainLooper()).post { create.run(); done.countDown() }
+            runCatching { done.await(5, TimeUnit.SECONDS) }
+        }
+    }
+
+    private fun readCookie(url: String?): String {
+        val cm = runCatching { CookieManager.getInstance() }.getOrNull() ?: return ""
+        val direct = url?.let { u -> runCatching { cm.getCookie(u) }.getOrNull() }.orEmpty()
+        if (direct.isNotBlank()) return direct
+        return runCatching { cm.getCookie(NetMirrorSession.SITE_HOME) }.getOrNull().orEmpty()
+    }
+
+    /** Cookie header for a CDN request: cached snapshot, refreshed when stale or blank. */
+    private fun cookieFor(url: String?): String {
+        val now = System.currentTimeMillis()
+        val cached = sessionCookie
+        if (cached.isNotBlank() && now - sessionCookieAt < COOKIE_TTL_MS) return cached
+        var cookie = readCookie(url)
+        if (cookie.isBlank()) {
+            warmCookieStore()
+            cookie = readCookie(url)
+        }
+        if (cookie.isNotBlank()) {
+            sessionCookie = cookie
+            sessionCookieAt = now
+            return cookie
+        }
+        return cached
+    }
 
     /** Live Download records keyed by request id, for Compose. */
     val downloads = mutableStateMapOf<String, Download>()
@@ -103,29 +185,24 @@ object OfflineDownloads {
                 .connectionPool(okhttp3.ConnectionPool(64, 5, java.util.concurrent.TimeUnit.MINUTES))
                 .dispatcher(okhttp3.Dispatcher().apply { maxRequests = 64; maxRequestsPerHost = 32 })
                 .build()
+            // Every header is resolved per request below: cookies and Referer
+            // belong to the URL being fetched, not to the process.
             val base = androidx.media3.datasource.okhttp.OkHttpDataSource.Factory(http)
-                .setDefaultRequestProperties(
-                    mapOf(
-                        "User-Agent" to NetMirrorSession.WEB_UA,
-                        "Referer" to NetMirrorApi.REFERER,
-                        "Origin" to "https://net52.cc",
-                        "Accept-Encoding" to "identity",
-                    ),
-                )
 
-            // Cookies belong to the URL being fetched, not the process, so resolve
-            // them on every DataSpec instead of freezing one header at startup.
+            // Cookies belong to the URL being fetched, not the process: the
+            // snapshot self-heals (warm provider + TTL re-read) instead of
+            // freezing whatever was in memory when the process started. The
+            // Referer follows the live player host (see refererFor).
             upstream = ResolvingDataSource.Factory(base) { spec ->
-                val cookie = sessionCookie.ifBlank {
-                    CookieManager.getInstance().getCookie(spec.uri.toString())
-                        ?: CookieManager.getInstance().getCookie(NetMirrorSession.SITE_HOME)
-                }
+                val uri = spec.uri.toString()
+                val cookie = cookieFor(uri)
+                val referer = refererFor(uri)
                 val headers = buildMap {
                     put("User-Agent", NetMirrorSession.WEB_UA)
-                    put("Referer", NetMirrorApi.REFERER)
-                    put("Origin", "https://net52.cc")
+                    put("Referer", referer)
+                    put("Origin", referer.trimEnd('/'))
                     put("Accept-Encoding", "identity")
-                    if (!cookie.isNullOrBlank()) put("Cookie", cookie)
+                    if (cookie.isNotBlank()) put("Cookie", cookie)
                 }
                 spec.withAdditionalHeaders(headers)
             }
@@ -156,7 +233,17 @@ object OfflineDownloads {
                     downloadManager: DownloadManager,
                     download: Download,
                     finalException: Exception?,
-                ) = refresh()
+                ) {
+                    if (download.state == Download.STATE_FAILED) {
+                        Log.e(
+                            TAG,
+                            "download failed id=${download.request.id} " +
+                                "bytes=${download.bytesDownloaded} stop=${download.stopReason}",
+                            finalException,
+                        )
+                    }
+                    refresh()
+                }
 
                 override fun onDownloadRemoved(downloadManager: DownloadManager, download: Download) = refresh()
             })
@@ -213,11 +300,20 @@ object OfflineDownloads {
             it.state == Download.STATE_DOWNLOADING || it.state == Download.STATE_QUEUED
         }
         if (active == keepAlive) return
-        keepAlive = active
-        runCatching {
-            val i = android.content.Intent(appContext, DownloadKeepAliveService::class.java)
-            if (active) androidx.core.content.ContextCompat.startForegroundService(appContext, i)
-            else appContext.stopService(i)
+        val i = android.content.Intent(appContext, DownloadKeepAliveService::class.java)
+        if (active) {
+            // Foreground dataSync service keeps the process alive and the CPU
+            // awake while the app is backgrounded or swiped out of recents, so
+            // the segment workers keep running. If the start is refused (app
+            // in background on Android 12+) leave keepAlive false so the next
+            // refresh retries once the app is in the foreground again.
+            keepAlive = runCatching {
+                androidx.core.content.ContextCompat.startForegroundService(appContext, i)
+                true
+            }.getOrDefault(false)
+        } else {
+            keepAlive = false
+            runCatching { appContext.stopService(i) }
         }
     }
 
@@ -256,13 +352,12 @@ object OfflineDownloads {
             onResult(Result.failure(IllegalStateException("Already downloaded")))
             return
         }
+        // Seed the live site origin from the captured stream host so the first
+        // request (and any resume after a restart) carries the right Referer.
+        NetMirrorApi.siteOriginOf(url)?.let { liveSiteOrigin = it }
         // Prime the cookie snapshot once, before the downloader starts hitting
         // the manifest and segments from its own worker threads.
-        runCatching {
-            val cookie = CookieManager.getInstance().getCookie(url)
-                ?: CookieManager.getInstance().getCookie(NetMirrorSession.SITE_HOME)
-            if (!cookie.isNullOrBlank()) sessionCookie = cookie
-        }
+        runCatching { cookieFor(url) }
         val item = MediaItem.Builder()
             .setUri(url)
             .setMimeType(MimeTypes.APPLICATION_M3U8)
@@ -311,10 +406,12 @@ object OfflineDownloads {
             override fun onPrepared(helper: DownloadHelper, isMediaItemPrepared: Boolean) {
                 try {
                     val request = helper.getDownloadRequest(meta.toJson().toByteArray(Charsets.UTF_8))
+                    Log.i(TAG, "queued ${request.id} (${request.uri.toString().take(90)})")
                     manager.addDownload(request)
                     refresh()
                     onResult(Result.success(request.id))
                 } catch (e: Exception) {
+                    Log.e(TAG, "getDownloadRequest failed for $url", e)
                     onResult(Result.failure(e))
                 } finally {
                     helper.release()
@@ -322,6 +419,7 @@ object OfflineDownloads {
             }
 
             override fun onPrepareError(helper: DownloadHelper, e: java.io.IOException) {
+                Log.e(TAG, "manifest prepare failed for $url", e)
                 helper.release()
                 onResult(Result.failure(e))
             }

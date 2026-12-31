@@ -1,6 +1,7 @@
 package com.netflix.app.hotstar.data
 
 import android.webkit.CookieManager
+import com.netflix.app.data.NetMirrorApi
 import com.netflix.app.data.NetMirrorSession
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -224,7 +225,30 @@ object HsSite {
      * player page does: play.php token -> player.php attrs (time/hash/title) ->
      * POST-less GET `/mobile/hs/playlist2.php?id=&t=&tm=&h=` -> sources[].
      */
+    /** Code carried by [SiteException] when the CDN answered with its abuse clip. */
+    const val CODE_ABUSE = 220884
+
+    const val ABUSE_MESSAGE =
+        "NetMirror is serving its \"STOP Abuse\" clip instead of this title (session missing or rate-limited). " +
+            "Sign in to NetMirror or try again in a few minutes."
+
     suspend fun sources(playId: String): List<PlaySource> = withContext(Dispatchers.IO) {
+        var last: SiteException? = null
+        // A fresh play.php token usually mints a clean master on the next try
+        // when the placeholder came from a momentary throttle; give it 3 shots.
+        for (attempt in 0 until 3) {
+            try {
+                return@withContext resolveSources(playId)
+            } catch (e: SiteException) {
+                last = e
+                if (e.code != CODE_ABUSE) throw e
+                if (attempt < 2) Thread.sleep(600)
+            }
+        }
+        throw last ?: SiteException("No stream for this title")
+    }
+
+    private fun resolveSources(playId: String): List<PlaySource> {
         val body = "id=" + URLEncoder.encode(playId, "UTF-8")
         val json = JSONObject(call("$API/play.php", method = "POST", body = body))
         val h = json.optString("h")
@@ -250,7 +274,17 @@ object HsSite {
             out += PlaySource(o.optString("label").ifBlank { "Auto" }, url)
         }
         if (out.isEmpty()) throw SiteException("No stream for this title")
-        out
+        // Guard: with a stale/missing site session (or while the network is
+        // rate-limited) the CDN still answers 200 with a well-formed master
+        // whose variants all point at the fixed "STOP Abuse" clip. Probe the
+        // master here so neither the player nor a download ever surfaces it as
+        // if it were the title.
+        val master = out.firstOrNull { it.label.equals("Auto", ignoreCase = true) } ?: out.first()
+        val probe = runCatching { call(master.url, referer = "https://net89.cc/") }.getOrNull()
+        if (probe != null && NetMirrorApi.isAbusePlaylist(probe)) {
+            throw SiteException(ABUSE_MESSAGE, CODE_ABUSE)
+        }
+        return out
     }
 
     private fun bodyAttr(html: String, name: String): String =

@@ -12,7 +12,15 @@ data class Episode(
     val airDate: String,
 )
 
-data class Season(val number: Int, val episodes: List<Episode>, val id: String = "")
+data class Season(
+    val number: Int,
+    val episodes: List<Episode>,
+    val id: String = "",
+    /** Episode count reported by the site's season index (`ep`) before all pages load. */
+    val expectedCount: Int = 0,
+    /** True once every page of this season has been fetched. */
+    val complete: Boolean = false,
+)
 
 data class Title(
     val id: String,
@@ -48,6 +56,7 @@ data class Title(
 ) {
     val durationLabel: String
         get() = if (kind == Kind.Movie) "${minutes / 60} h ${minutes % 60} min"
+        else if (seasons.isEmpty()) ""
         else "${seasons.size} Season" + if (seasons.size > 1) "s" else ""
 }
 

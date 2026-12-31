@@ -24,6 +24,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
@@ -48,6 +50,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -66,6 +69,7 @@ import coil.compose.AsyncImage
 import com.netflix.app.data.AppState
 import com.netflix.app.data.DownloadMeta
 import com.netflix.app.data.Episode
+import com.netflix.app.data.NetMirrorApi
 import com.netflix.app.data.NetMirrorSession
 import com.netflix.app.data.OfflineDownloads
 import com.netflix.app.data.Repository
@@ -81,6 +85,7 @@ import com.netflix.app.ui.components.NetflixPlayPauseIcon
 import com.netflix.app.ui.components.PlayerQualityChip
 import com.netflix.app.ui.theme.FxColors
 import com.netflix.app.ui.theme.NetflixWidthScale
+import com.netflix.app.util.runCatchingCancellable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.Canvas
 import androidx.compose.ui.geometry.CornerRadius
@@ -279,6 +284,9 @@ private fun PlayerScreenBody(id: String, episodeId: String?, startDownload: Bool
     var sheet by remember { mutableStateOf(PlayerSheet.NONE) }
     var locked by remember { mutableStateOf(false) }
     var speed by remember { mutableFloatStateOf(1f) }
+    // Press-and-hold boost: real Netflix plays at 1.5x while the finger stays
+    // down (controls hidden) and shows "1.5x" + fast-forward mark top centre.
+    var holdSpeed by remember { mutableStateOf(false) }
     var seekFlash by remember { mutableStateOf<String?>(null) }
     var seekFlashVisible by remember { mutableStateOf(false) }
     var seekFlashTick by remember { mutableIntStateOf(0) }
@@ -318,6 +326,11 @@ private fun PlayerScreenBody(id: String, episodeId: String?, startDownload: Bool
         seekFlash = label
         seekFlashVisible = true
         seekFlashTick++
+    }
+
+    fun setPlaybackRate(rate: Float) {
+        val js = "var v=document.querySelector('video'); if(v)v.playbackRate=$rate;"
+        webRef?.evaluateJavascript(js, null)
     }
 
     fun visibleTextTracks(): List<TrackInfo> = textTracks.filterNot {
@@ -392,37 +405,69 @@ private fun PlayerScreenBody(id: String, episodeId: String?, startDownload: Bool
             val t = Repository.detail(id)
             title = t
             if (t.type == TitleType.SERIES) {
-                // The episode being started can belong to a season whose episode
-                // list hasn't been fetched yet (resume mark from an older season,
-                // deep link): walk the seasons until the play id is found so the
-                // Episodes panel opens on the right season.
-                var foundSeason: Season? = null
-                var foundEps: List<Episode>? = null
-                if (episodeId != null) {
-                    for (s in t.seasons) {
-                        val eps = if (s.episodes.isNotEmpty()) {
-                            s.episodes
-                        } else {
-                            runCatching { Repository.seasonEpisodes(t.id, s.id) }.getOrNull().orEmpty()
+                // Resolve the season this play id actually belongs to: cached
+                // season lists first, then the season remembered when the
+                // episode last played, then the remaining seasons. The old code
+                // fell back to the site's default season (Season 3) with index 0
+                // when a fetch hiccuped, so "Next Ep." after S1:E1 jumped to
+                // S3:E2. Never guess an index now: -1 when the episode isn't in
+                // the resolved list (Next Ep. stays hidden), and the season is
+                // the remembered one rather than the site's default.
+                val ordered = t.seasons.sortedBy { it.number }
+                val wanted = episodeId ?: AppState.resumePlayId(id)
+                var targetSeason: Season? = null
+                var targetEps: List<Episode> = emptyList()
+                if (wanted != null) {
+                    val cached = ordered.firstOrNull { s -> s.episodes.any { it.id == wanted } }
+                    if (cached != null) {
+                        targetSeason = cached
+                        targetEps = cached.episodes
+                    }
+                    if (targetSeason == null) {
+                        val remembered = AppState.seasonOf(id)
+                        for (s in ordered.sortedBy { if (it.number == remembered) 0 else 1 }) {
+                            val eps = if (s.episodes.isNotEmpty()) {
+                                s.episodes
+                            } else {
+                                runCatchingCancellable { Repository.seasonEpisodes(t.id, s.id) }
+                                    .getOrNull().orEmpty()
+                            }
+                            if (eps.any { it.id == wanted }) {
+                                targetSeason = s
+                                targetEps = eps
+                                break
+                            }
                         }
-                        if (eps.any { it.id == episodeId }) {
-                            foundSeason = s
-                            foundEps = eps
-                            break
+                    }
+                    if (targetSeason == null) {
+                        val remembered = AppState.seasonOf(id)
+                        targetSeason = ordered.firstOrNull { it.number == remembered } ?: ordered.firstOrNull()
+                        if (targetSeason != null) {
+                            targetEps = runCatchingCancellable {
+                                Repository.seasonEpisodes(t.id, targetSeason!!.id)
+                            }.getOrNull().orEmpty().ifEmpty {
+                                targetSeason!!.episodes
+                            }
+                        }
+                    }
+                } else {
+                    // Nothing asked and no watch mark: Season 1, first episode.
+                    targetSeason = ordered.firstOrNull()
+                    if (targetSeason != null) {
+                        targetEps = if (targetSeason.episodes.isNotEmpty()) {
+                            targetSeason.episodes
+                        } else {
+                            runCatchingCancellable { Repository.seasonEpisodes(t.id, targetSeason.id) }
+                                .getOrNull().orEmpty()
                         }
                     }
                 }
-                val targetSeason = foundSeason
-                    ?: t.seasons.firstOrNull { it.number == t.defaultSeason }
-                    ?: t.seasons.firstOrNull()
                 if (targetSeason != null) {
-                    val eps = foundEps ?: Repository.seasonEpisodes(t.id, targetSeason.id)
-                    episodes = eps
-                    val idx = eps.indexOfFirst { it.id == episodeId }
-                    episodeIndex = if (idx >= 0) idx else 0
+                    episodes = targetEps
+                    episodeIndex = if (wanted != null) targetEps.indexOfFirst { it.id == wanted } else 0
                     currentSeasonNo = targetSeason.number
                     panelSeason = targetSeason.number
-                    panelEpisodes = eps
+                    panelEpisodes = targetEps
                 }
             }
             val initial = episodeId
@@ -432,6 +477,11 @@ private fun PlayerScreenBody(id: String, episodeId: String?, startDownload: Bool
             playId = initial
             if (t.type == TitleType.SERIES) {
                 episodeIndex = episodes.indexOfFirst { it.id == initial }
+                if (episodeIndex >= 0) AppState.rememberSeason(id, currentSeasonNo)
+                // Claim the episode up front (unless it is the same one already
+                // marked, whose resume fraction must survive): leaving within
+                // the first poll must not leave the previous episode as the mark.
+                if (AppState.resumePlayId(id) != initial) AppState.beginPlayback(id, initial)
             }
         } catch (e: CancellationException) {
             throw e
@@ -472,6 +522,7 @@ private fun PlayerScreenBody(id: String, episodeId: String?, startDownload: Bool
         val ep = list.getOrNull(index) ?: return
         saveProgress()
         AppState.beginPlayback(id, ep.id)
+        AppState.rememberSeason(id, seasonNo)
         episodes = list
         episodeIndex = index
         currentSeasonNo = seasonNo
@@ -661,7 +712,16 @@ private fun PlayerScreenBody(id: String, episodeId: String?, startDownload: Bool
                 },
                 onWebView = { wv -> webRef = wv },
                 onStream = { url ->
-                    if (sniffedStream == null || url.contains("master", ignoreCase = true)) {
+                    if (NetMirrorApi.isAbuseUrl(url)) {
+                        // The site player is being fed NetMirror's "STOP Abuse"
+                        // placeholder (stale session or rate-limited network):
+                        // refuse it instead of showing that clip as the title.
+                        if (resolveError == null) {
+                            resolveError = "NetMirror is serving its \"STOP Abuse\" clip instead of this title " +
+                                "(session missing or rate-limited). Sign in to NetMirror or try again in a few minutes."
+                            resolving = false
+                        }
+                    } else if (sniffedStream == null || url.contains("master", ignoreCase = true)) {
                         sniffedStream = url
                     }
                 },
@@ -673,21 +733,85 @@ private fun PlayerScreenBody(id: String, episodeId: String?, startDownload: Bool
             }
         }
 
-        // gesture layer
+        // gesture layer — real Netflix player behaviour measured on the phone
+        // (2340x1080 landscape): tap toggles the controls, double-tap left/right
+        // seeks ±10 s, and a press-and-hold anywhere on the video plays at 1.5x
+        // while held (hold left, centre and right all advanced 15 s in 13.9 s
+        // wall). Holding with the controls up does nothing; releasing restores
+        // the operator's chosen Speed-menu rate.
         Row(Modifier.fillMaxSize()) {
             listOf(-1, 1).forEach { dir ->
                 Box(
                     Modifier.weight(1f).fillMaxHeight().pointerInput(locked) {
-                        detectTapGestures(
-                            onTap = { controlsVisible = !controlsVisible },
-                            onDoubleTap = {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val id = down.id
+                            val slop = viewConfiguration.touchSlop
+                            var upChange: PointerInputChange? = null
+                            var moved = false
+                            val beforeTimeout = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                                while (true) {
+                                    val e = awaitPointerEvent()
+                                    val ch = e.changes.firstOrNull { it.id == id } ?: break
+                                    if (!ch.pressed) { upChange = ch; break }
+                                    if ((ch.position - down.position).getDistance() > slop) {
+                                        moved = true
+                                        break
+                                    }
+                                }
+                            }
+                            if (beforeTimeout == null && upChange == null && !moved) {
+                                // long press: hold-to-speed-up
+                                val canBoost = !locked && !controlsVisible &&
+                                    sheet == PlayerSheet.NONE && !episodesOpen && ready
+                                if (canBoost) {
+                                    down.consume()
+                                    holdSpeed = true
+                                    setPlaybackRate(1.5f)
+                                    while (true) {
+                                        val e = awaitPointerEvent()
+                                        val ch = e.changes.firstOrNull { it.id == id }
+                                        ch?.consume()
+                                        if (ch == null || !ch.pressed) break
+                                    }
+                                    holdSpeed = false
+                                    setPlaybackRate(speed)
+                                } else {
+                                    // Swallow the hold so its release never reads as a tap.
+                                    while (true) {
+                                        val e = awaitPointerEvent()
+                                        val ch = e.changes.firstOrNull { it.id == id }
+                                        if (ch == null || !ch.pressed) break
+                                    }
+                                }
+                                return@awaitEachGesture
+                            }
+                            if (moved || upChange == null) return@awaitEachGesture
+                            // tap: toggle controls unless a second tap follows (double = ±10 s)
+                            var second: PointerInputChange? = null
+                            withTimeoutOrNull(viewConfiguration.doubleTapTimeoutMillis) {
+                                while (second == null) {
+                                    val e = awaitPointerEvent()
+                                    second = e.changes.firstOrNull { it.pressed }
+                                }
+                            }
+                            val sd = second
+                            if (sd != null) {
+                                while (true) {
+                                    val e = awaitPointerEvent()
+                                    val ch = e.changes.firstOrNull { it.id == sd.id }
+                                    ch?.consume()
+                                    if (ch == null || !ch.pressed) break
+                                }
                                 if (!locked) {
                                     val wv = webRef
                                     if (dir < 0) { wv?.evaluateJavascript("var v=document.querySelector('video'); if(v)v.currentTime=Math.max(0,v.currentTime-10);", null); flashSeek("-10") }
                                     else { wv?.evaluateJavascript("var v=document.querySelector('video'); if(v)v.currentTime=v.currentTime+10;", null); flashSeek("+10") }
                                 }
-                            },
-                        )
+                            } else {
+                                controlsVisible = !controlsVisible
+                            }
+                        }
                     },
                 )
             }
@@ -748,6 +872,35 @@ private fun PlayerScreenBody(id: String, episodeId: String?, startDownload: Bool
                 )
                 Spacer(Modifier.width(8.dp))
                 Text("${flashLabel.orEmpty().drop(1)} s", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+
+        // Real hold-to-speed mark (phone frame 2340x1080): white "1.5x" (digit
+        // cap height 9.3 dp) + the 14.67 x 11.33 dp double-triangle, 4.67 dp gap;
+        // the 45.3 x 11.3 dp ink block is centred and its centre sits 25.8 dp
+        // below the top edge. No pill or backdrop behind it.
+        AnimatedVisibility(
+            visible = holdSpeed,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.TopCenter).padding(top = 13.8.dp),
+        ) {
+            Row(
+                modifier = Modifier.offset(x = 2.2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "1.5x",
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Icon(
+                    NfIcons.NfHoldForward,
+                    null,
+                    tint = Color.White,
+                    modifier = Modifier.size(24.dp),
+                )
             }
         }
 
@@ -848,7 +1001,7 @@ private fun PlayerScreenBody(id: String, episodeId: String?, startDownload: Bool
                 }
                 // centre transport: 84 dp tap boxes with 102 dp gaps (186 dp centres)
                 Row(
-                    Modifier.align(Alignment.Center).padding(top = 4.dp),
+                    Modifier.align(Alignment.Center),
                     horizontalArrangement = Arrangement.spacedBy(102.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -1486,6 +1639,21 @@ internal fun HiddenPlayer(
                         val u = request.url?.toString().orEmpty()
                         if (u.contains(".m3u8", ignoreCase = true)) {
                             main.post { onStream(u) }
+                            if (background) {
+                                // The playlist URL carries a single-use token. If the
+                                // WebView also fetches it, the token is burned and the
+                                // downloader's own manifest request comes back 404.
+                                // In background (download-resolver) mode answer the
+                                // WebView locally so only the downloader consumes it.
+                                return WebResourceResponse(
+                                    "application/vnd.apple.mpegurl",
+                                    "utf-8",
+                                    200,
+                                    "OK",
+                                    mapOf("Access-Control-Allow-Origin" to "*"),
+                                    "#EXTM3U\n".toByteArray().inputStream(),
+                                )
+                            }
                         }
                         return null
                     }

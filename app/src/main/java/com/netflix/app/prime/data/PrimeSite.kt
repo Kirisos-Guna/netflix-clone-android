@@ -1,6 +1,7 @@
 package com.netflix.app.prime.data
 
 import android.webkit.CookieManager
+import com.netflix.app.data.NetMirrorApi
 import com.netflix.app.data.NetMirrorSession
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -69,12 +70,27 @@ object PrimeSite {
 
     // ---------------------------------------------------------------- transport
 
+    // The site API throttles bursts with 403/429: keep a small shared gap between
+    // requests so season pages and metadata never knock each other out.
+    private val paceLock = Any()
+    private var lastCallAt = 0L
+    private const val MIN_CALL_GAP_MS = 180L
+
+    private fun pace() {
+        synchronized(paceLock) {
+            val wait = MIN_CALL_GAP_MS - (System.currentTimeMillis() - lastCallAt)
+            if (wait > 0) Thread.sleep(wait)
+            lastCallAt = System.currentTimeMillis()
+        }
+    }
+
     private fun call(
         url: String,
         method: String = "GET",
         body: String? = null,
         referer: String = HOME,
     ): String {
+        pace()
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 20_000
@@ -149,15 +165,54 @@ object PrimeSite {
         json
     }
 
+    /** One page of episodes for a season plus whether another page exists. */
+    suspend fun episodesPage(
+        seriesId: String,
+        seasonId: String,
+        page: Int,
+    ): Pair<List<JSONObject>, Boolean> = withContext(Dispatchers.IO) {
+        var lastError: Exception? = null
+        repeat(3) { attempt ->
+            try {
+                val json = JSONObject(
+                    call("$API/episodes.php?s=$seasonId&series=$seriesId&page=$page"),
+                )
+                val arr: JSONArray? = json.optJSONArray("episodes")
+                val out = ArrayList<JSONObject>()
+                if (arr != null) {
+                    for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { out += it }
+                }
+                val hasNext = json.optInt("nextPageShow", 0) == 1 && out.isNotEmpty()
+                return@withContext (out to hasNext)
+            } catch (e: Exception) {
+                lastError = e
+                kotlinx.coroutines.delay(700L * (attempt + 1))
+            }
+        }
+        throw lastError ?: SiteException("Couldn't load episodes")
+    }
+
     suspend fun episodes(seriesId: String, seasonId: String): List<JSONObject> = withContext(Dispatchers.IO) {
         val out = ArrayList<JSONObject>()
+        val seenIds = HashSet<String>()
         var page = 1
-        while (page <= 8) {
-            val json = JSONObject(call("$API/episodes.php?s=$seasonId&series=$seriesId&page=$page"))
-            val arr: JSONArray = json.optJSONArray("episodes") ?: break
-            if (arr.length() == 0) break
-            for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { out += it }
-            if (json.optInt("nextPageShow", 0) != 1) break
+        while (page <= 25) {
+            val (items, hasNext) = try {
+                episodesPage(seriesId, seasonId, page)
+            } catch (e: Exception) {
+                // Keep pages already fetched rather than dropping the whole season.
+                break
+            }
+            var added = 0
+            items.forEach { o ->
+                val id = o.optString("id").ifBlank { "${page}_$added" }
+                if (seenIds.add(id)) {
+                    out += o
+                    added++
+                }
+            }
+            // Guard against a server ignoring the page parameter.
+            if (!hasNext || added == 0) break
             page++
         }
         out
@@ -198,7 +253,28 @@ object PrimeSite {
      * POST /pv/play.php -> player page attrs (time / hash / title) ->
      * GET net89 `/pv/playlist2.php?id=&t=&tm=&h=` -> sources[].
      */
+    /** Code carried by [SiteException] when the CDN answered with its abuse clip. */
+    const val CODE_ABUSE = 220884
+
+    const val ABUSE_MESSAGE =
+        "NetMirror is serving its \"STOP Abuse\" clip instead of this title (session missing or rate-limited). " +
+            "Sign in to NetMirror or try again in a few minutes."
+
     suspend fun sources(playId: String): List<PlaySource> = withContext(Dispatchers.IO) {
+        var last: SiteException? = null
+        for (attempt in 0 until 3) {
+            try {
+                return@withContext resolveSources(playId)
+            } catch (e: SiteException) {
+                last = e
+                if (e.code != CODE_ABUSE) throw e
+                if (attempt < 2) Thread.sleep(600)
+            }
+        }
+        throw last ?: SiteException("No stream for this title")
+    }
+
+    private fun resolveSources(playId: String): List<PlaySource> {
         val body = "id=" + java.net.URLEncoder.encode(playId, "UTF-8")
         val json = JSONObject(call("$API/play.php", method = "POST", body = body))
         val h = json.optString("h")
@@ -223,7 +299,14 @@ object PrimeSite {
             out += PlaySource(o.optString("label").ifBlank { "Auto" }, url)
         }
         if (out.isEmpty()) throw SiteException("No stream for this title")
-        out
+        // Refuse the CDN's "STOP Abuse" placeholder master (stale session or
+        // rate-limited network) so a download never records that clip.
+        val master = out.firstOrNull { it.label.equals("Auto", ignoreCase = true) } ?: out.first()
+        val probe = runCatching { call(master.url, referer = "https://net89.cc/") }.getOrNull()
+        if (probe != null && NetMirrorApi.isAbusePlaylist(probe)) {
+            throw SiteException(ABUSE_MESSAGE, CODE_ABUSE)
+        }
+        return out
     }
 
     private fun bodyAttr(html: String, name: String): String =

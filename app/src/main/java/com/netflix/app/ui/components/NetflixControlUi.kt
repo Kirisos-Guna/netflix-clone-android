@@ -59,7 +59,9 @@ import com.airbnb.lottie.compose.rememberLottieComposition
 import com.netflix.app.R
 import com.netflix.app.ui.theme.FxColors
 import com.netflix.app.ui.theme.NavMonoFont
+import kotlin.math.atan2
 import kotlin.math.ceil
+import kotlin.math.hypot
 
 /**
  * Real Netflix My List plus → check animation, driven by the exact Lottie
@@ -90,10 +92,17 @@ fun NetflixMyListIcon(
 }
 
 /**
- * Play/Pause morph from Netflix's own `play-pause.json`: frame 0 = Play
- * triangle, frame 20 = two pause bars, 60 fps = 333 ms with
- * cubic-bezier(0.34, 1, 0.66, 0). Render at 62 dp to match the 37.7 x 41.3 dp
- * ink measured on the phone player.
+ * Real Netflix player centre Play/Pause control, measured off the phone frame
+ * (2340x1080 @ 3 px/dp, button centre (1170, 540)):
+ *  - Pause (playing): two rounded bars 14 x 42 dp, 8 dp gap (36 dp total),
+ *    1.5 dp corners, centred on the button (ink 108 x 126 px on the phone).
+ *  - Play (paused): rounded triangle 37.7 x 40.7 dp — vertical left edge, apex
+ *    right, 1.83 dp corners — bbox centre shifted 3.7 dp right of the button
+ *    centre so the triangle reads optically centred (ink 113 x 122 px).
+ * The old Lottie was a different icon set (sharp-cornered triangle, 10.3 x
+ * 46.5 dp bars with a 10.3 dp gap and no rounding), which also parked on its
+ * middle frame as a downward triangle. Replaced with the measured shapes; the
+ * two states cross-fade with a slight scale ease over 260 ms.
  */
 @Composable
 fun NetflixPlayPauseIcon(
@@ -101,21 +110,82 @@ fun NetflixPlayPauseIcon(
     modifier: Modifier = Modifier,
     box: Dp = 62.dp,
 ) {
-    val composition by rememberLottieComposition(LottieCompositionSpec.RawRes(R.raw.lottie_play_pause))
-    // Same fix as the My List icon: Lottie already eases the shape keyframes,
-    // so the outer clock is linear over 21 frames @ 60 fps (350 ms). The old
-    // (0.34,1,0.66,0) tween doubled the easing and parked the morph on the
-    // half-way down-triangle frame.
-    val progress by animateFloatAsState(
+    val t by animateFloatAsState(
         targetValue = if (isPlaying) 1f else 0f,
-        animationSpec = tween(durationMillis = 350, easing = LinearEasing),
+        animationSpec = tween(durationMillis = 260, easing = LinearEasing),
         label = "netflixPlayPause",
     )
-    LottieAnimation(
-        composition = composition,
-        progress = { progress },
-        modifier = modifier.size(box),
-    )
+    Canvas(modifier.size(box)) {
+        val s = size.minDimension / 62f          // dp → px inside the 62 dp box
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+
+        // Pause bars (playing): 14 x 42 dp, 8 dp gap, 1.5 dp corners.
+        if (t > 0.001f) {
+            val k = (0.88f + 0.12f * t) * s
+            val barW = 14f * k
+            val barH = 42f * k
+            val gap = 8f * k
+            val radius = CornerRadius(1.5f * k, 1.5f * k)
+            val color = Color.White.copy(alpha = t)
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(cx - gap / 2f - barW, cy - barH / 2f),
+                size = Size(barW, barH),
+                cornerRadius = radius,
+            )
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(cx + gap / 2f, cy - barH / 2f),
+                size = Size(barW, barH),
+                cornerRadius = radius,
+            )
+        }
+
+        // Play triangle (paused): corner-circle centres inset from the sharp
+        // vertices (-15,-21.4) (-15,21.4) (22.6,0), corner radius 1.83 dp.
+        val playAlpha = 1f - t
+        if (playAlpha > 0.001f) {
+            val k = (0.88f + 0.12f * playAlpha) * s
+            val r = 1.83f * k
+            val corners = listOf(
+                Offset(cx - 13.165f * k, cy - 18.326f * k),
+                Offset(cx - 13.165f * k, cy + 18.326f * k),
+                Offset(cx + 20.518f * k, cy),
+            )
+            drawPath(
+                path = roundedPolygonPath(corners, r),
+                color = Color.White.copy(alpha = playAlpha),
+            )
+        }
+    }
+}
+
+/** Rounded polygon: arcs of radius [r] centred on [corners] joined by straight edges. */
+private fun roundedPolygonPath(corners: List<Offset>, r: Float): Path {
+    val path = Path()
+    val n = corners.size
+    fun outward(from: Offset, to: Offset): Offset {
+        val dx = to.x - from.x
+        val dy = to.y - from.y
+        val len = hypot(dx, dy).coerceAtLeast(0.0001f)
+        return Offset(-dy / len, dx / len)
+    }
+    val incoming = List(n) { i -> outward(corners[(i + n - 1) % n], corners[i]) }
+    val outgoing = List(n) { i -> outward(corners[i], corners[(i + 1) % n]) }
+    for (i in 0 until n) {
+        val c = corners[i]
+        val a1 = Math.toDegrees(atan2(incoming[i].y.toDouble(), incoming[i].x.toDouble())).toFloat()
+        val a2 = Math.toDegrees(atan2(outgoing[i].y.toDouble(), outgoing[i].x.toDouble())).toFloat()
+        var sweep = a2 - a1
+        while (sweep > 180f) sweep -= 360f
+        while (sweep < -180f) sweep += 360f
+        val start = Offset(c.x + incoming[i].x * r, c.y + incoming[i].y * r)
+        if (i == 0) path.moveTo(start.x, start.y) else path.lineTo(start.x, start.y)
+        path.arcTo(Rect(c.x - r, c.y - r, c.x + r, c.y + r), a1, sweep, false)
+    }
+    path.close()
+    return path
 }
 
 /**

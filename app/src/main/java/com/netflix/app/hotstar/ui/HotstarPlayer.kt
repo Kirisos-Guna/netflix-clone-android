@@ -117,6 +117,7 @@ import com.netflix.app.hotstar.data.HsSite
 import com.netflix.app.hotstar.data.HsRepo
 import com.netflix.app.hotstar.data.HsTitle
 import com.netflix.app.ui.components.AppIcons
+import com.netflix.app.ui.components.NetMirrorSessionWarmup
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -236,6 +237,12 @@ fun HotstarPlayer(
         }
     }
     var failure by remember(playId) { mutableStateOf<String?>(null) }
+    // Re-run the stream resolve after a silent session refresh; warmedOnce keeps
+    // the retry single-shot so a genuinely rate-limited network ends on a clear
+    // message instead of looping.
+    var resolveTick by remember(playId) { mutableIntStateOf(0) }
+    var sessionWarmup by remember(playId) { mutableStateOf(false) }
+    var warmedOnce by remember(playId) { mutableStateOf(false) }
     var controls by remember { mutableStateOf(true) }
     var settings by remember { mutableStateOf(false) }
     var fullscreen by remember { mutableStateOf(false) }
@@ -376,7 +383,7 @@ fun HotstarPlayer(
         }
     }
 
-    LaunchedEffect(playId, offlineRequestId) {
+    LaunchedEffect(playId, offlineRequestId, resolveTick) {
         failure = null
         state.position = 0f
         state.duration = 0f
@@ -422,8 +429,18 @@ fun HotstarPlayer(
             exo.prepare()
             exo.playWhenReady = true
         } catch (e: Exception) {
-            state.buffering = false
-            failure = e.message?.takeIf { it.isNotBlank() } ?: "Couldn't start this video."
+            if (e is HsSite.SiteException && e.code == HsSite.CODE_ABUSE && !warmedOnce) {
+                // NetMirror answered with its "STOP Abuse" placeholder because
+                // the site session went stale (or the network was flagged):
+                // refresh the visitor cookie in an invisible WebView and resolve
+                // once more — the clip itself is never shown.
+                warmedOnce = true
+                state.buffering = false
+                sessionWarmup = true
+            } else {
+                state.buffering = false
+                failure = e.message?.takeIf { it.isNotBlank() } ?: "Couldn't start this video."
+            }
         }
     }
 
@@ -670,6 +687,14 @@ fun HotstarPlayer(
     }
 
     Box(Modifier.fillMaxSize().background(PlayerBg)) {
+        if (sessionWarmup) {
+            NetMirrorSessionWarmup {
+                sessionWarmup = false
+                warmedOnce = true
+                state.buffering = true
+                resolveTick++
+            }
+        }
         Column(Modifier.fillMaxSize()) {
             // ---------------------------------------------------------- video
             // One PlayerView slot for the whole session: portrait <-> fullscreen

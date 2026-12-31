@@ -15,6 +15,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
@@ -27,6 +29,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -77,6 +80,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -240,13 +246,22 @@ fun PrimeWebPlayer(titleId: String, startSeason: Int, startEpisode: Int, onBack:
             loaded = true
             return@LaunchedEffect
         }
-        PrimeRepo.details(titleId)?.let { full ->
-            title = full
+        PrimeRepo.details(titleId)?.let { base ->
+            var full = base
             if (full.kind == Kind.Series && full.seasons.isNotEmpty()) {
                 if (full.seasons.none { it.number == season }) season = full.seasons.last().number
-                val eps = full.seasons.firstOrNull { it.number == season }?.episodes.orEmpty()
-                if (eps.none { it.number == episode }) episode = eps.firstOrNull()?.number ?: 1
+                var eps = full.seasons.firstOrNull { it.number == season }?.episodes.orEmpty()
+                if (eps.none { it.number == episode } && season > 0) {
+                    PrimeRepo.loadSeason(titleId, season)?.let { loaded ->
+                        full = loaded
+                        eps = full.seasons.firstOrNull { it.number == season }?.episodes.orEmpty()
+                    }
+                }
+                if (eps.isNotEmpty() && eps.none { it.number == episode }) {
+                    episode = eps.firstOrNull()?.number ?: 1
+                }
             }
+            title = full
         }
         loaded = true
     }
@@ -284,6 +299,13 @@ fun PrimeWebPlayer(titleId: String, startSeason: Int, startEpisode: Int, onBack:
     var controls by remember { mutableStateOf(true) }
     var scrub by remember { mutableStateOf<Float?>(null) }
     var poke by remember { mutableIntStateOf(0) }
+    // Prime double-tap scrub feedback (real Prime player, emulator 2400x1080):
+    // "+10 ⏩" / "⏪ -10" pill for the tapped side + the mini timeline with
+    // MM:SS / - MM:SS, shown ~0.9 s. Prime has NO hold-to-speed gesture.
+    var scrubSeek by remember { mutableStateOf<Int?>(null) }
+    var scrubDir by remember { mutableIntStateOf(1) }
+    var scrubPos by remember { mutableLongStateOf(0L) }
+    var scrubTick by remember { mutableIntStateOf(0) }
 
     // ---------------------------------------------------- offline ExoPlayer
     val offlineExo = remember(offlineReq) {
@@ -559,6 +581,14 @@ fun PrimeWebPlayer(titleId: String, startSeason: Int, startEpisode: Int, onBack:
         }
     }
 
+    // Scrub feedback lives for ~0.9 s then fades, like the real Prime pill.
+    LaunchedEffect(scrubTick) {
+        if (scrubTick > 0) {
+            delay(900)
+            scrubSeek = null
+        }
+    }
+
     val landscape = LocalConfiguration.current.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
@@ -594,10 +624,74 @@ fun PrimeWebPlayer(titleId: String, startSeason: Int, startEpisode: Int, onBack:
             }
         }
 
-        // Tap layer
+        // Gesture layer — real Prime Video player behaviour, measured on the
+        // emulator's Prime app (2400x1080 landscape): single tap toggles the
+        // controls; a double tap on the left/right half scrubs -10 s / +10 s
+        // and shows the pill + mini timeline (only while the controls are
+        // hidden); press-and-hold does nothing (no speed-up, unlike Netflix).
         Box(
-            Modifier.fillMaxSize().pointerInputTap {
-                if (sheet != PlayerSheet.None) sheet = PlayerSheet.None else controls = !controls
+            Modifier.fillMaxSize().pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val id = down.id
+                    var upChange: PointerInputChange? = null
+                    var moved = false
+                    val beforeTimeout = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                        while (true) {
+                            val e = awaitPointerEvent()
+                            val ch = e.changes.firstOrNull { it.id == id } ?: break
+                            if (!ch.pressed) { upChange = ch; break }
+                            if ((ch.position - down.position).getDistance() > viewConfiguration.touchSlop) {
+                                moved = true
+                                break
+                            }
+                        }
+                    }
+                    if (beforeTimeout == null && upChange == null && !moved) {
+                        // Long press: Prime ignores it; swallow so its release is not a tap.
+                        while (true) {
+                            val e = awaitPointerEvent()
+                            val ch = e.changes.firstOrNull { it.id == id }
+                            if (ch == null || !ch.pressed) break
+                        }
+                        return@awaitEachGesture
+                    }
+                    if (moved || upChange == null) return@awaitEachGesture
+                    // Second tap inside the double-tap window?
+                    var second: PointerInputChange? = null
+                    withTimeoutOrNull(viewConfiguration.doubleTapTimeoutMillis) {
+                        while (second == null) {
+                            val e = awaitPointerEvent()
+                            second = e.changes.firstOrNull { it.pressed }
+                        }
+                    }
+                    val sd = second
+                    if (sd != null) {
+                        while (true) {
+                            val e = awaitPointerEvent()
+                            val ch = e.changes.firstOrNull { it.id == sd.id }
+                            ch?.consume()
+                            if (ch == null || !ch.pressed) break
+                        }
+                        if (sheet == PlayerSheet.None) {
+                            val dir = if (sd.position.x < size.width / 2f) -1 else 1
+                            val before = state.position
+                            val rawTarget = before + dir * 10_000L
+                            val target = if (state.duration > 0L) {
+                                rawTarget.coerceIn(0L, state.duration)
+                            } else rawTarget.coerceAtLeast(0L)
+                            seekRel(dir * 10_000L)
+                            if (!controls) {
+                                scrubDir = dir
+                                scrubPos = target
+                                scrubSeek = dir * 10
+                                scrubTick++
+                            }
+                        }
+                    } else {
+                        if (sheet != PlayerSheet.None) sheet = PlayerSheet.None else controls = !controls
+                    }
+                }
             },
         )
 
@@ -610,6 +704,82 @@ fun PrimeWebPlayer(titleId: String, startSeason: Int, startEpisode: Int, onBack:
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Pill("Retry", primary = true) { retry++ }
                     Pill("Back") { onBack() }
+                }
+            }
+        }
+
+        // Scrub feedback after a double-tap (traced from the Prime frame):
+        // pill 70 px (26.7 dp) tall, #191919, radius 50%, centred vertically
+        // 171 dp in from the tapped edge; "+10" + double triangle on the right,
+        // double triangle + "-10" on the left. Mini timeline: track starts
+        // 107.8 dp from each side, 6.1 dp tall, white played part with round
+        // ends, #303030 to the next ad marker, #181818 after, gold #D8B525
+        // 4.95 dp markers at 32.7% and 68.2%, white MM:SS / - MM:SS below.
+        val flashSeek = scrubSeek
+        val flashOn = flashSeek != null && !controls && sheet == PlayerSheet.None
+        AnimatedVisibility(
+            visible = flashOn,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(if (scrubDir < 0) Alignment.CenterStart else Alignment.CenterEnd),
+        ) {
+            Box(Modifier.width(342.dp).fillMaxHeight(), contentAlignment = Alignment.Center) {
+                Row(
+                    Modifier.height(26.7.dp).clip(RoundedCornerShape(50)).background(Color(0xFF191919))
+                        .padding(horizontal = 13.5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (scrubDir < 0) {
+                        Icon(PrimeScrubBack, null, tint = Color.White, modifier = Modifier.size(11.8.dp, 10.3.dp))
+                        Spacer(Modifier.width(6.1.dp))
+                        Text(
+                            "${flashSeek ?: -10}", color = Color.White, fontSize = 13.3.sp,
+                            fontWeight = FontWeight.Bold, lineHeight = 14.sp, letterSpacing = (-0.3).sp,
+                        )
+                    } else {
+                        Text(
+                            "+${flashSeek ?: 10}", color = Color.White, fontSize = 13.3.sp,
+                            fontWeight = FontWeight.Bold, lineHeight = 14.sp, letterSpacing = (-0.3).sp,
+                        )
+                        Spacer(Modifier.width(6.9.dp))
+                        Icon(PrimeScrubForward, null, tint = Color.White, modifier = Modifier.size(11.8.dp, 10.3.dp))
+                    }
+                }
+            }
+        }
+        AnimatedVisibility(
+            visible = flashOn,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                .padding(start = 107.8.dp, end = 107.4.dp, bottom = 71.9.dp),
+        ) {
+            Column {
+                val dur = state.duration.coerceAtLeast(1L)
+                val frac = (scrubPos.toFloat() / dur).coerceIn(0f, 1f)
+                BoxWithConstraints(Modifier.fillMaxWidth().height(6.1.dp)) {
+                    Box(Modifier.fillMaxSize().clip(RoundedCornerShape(50)).background(Color(0xFF181818)))
+                    val nextMarker = listOf(0.327f, 0.682f).firstOrNull { it > frac + 0.001f }
+                    if (nextMarker != null && frac < 0.999f) {
+                        Box(
+                            Modifier.offset(x = maxWidth * frac)
+                                .width(maxWidth * (nextMarker - frac))
+                                .fillMaxHeight().background(Color(0xFF303030)),
+                        )
+                    }
+                    Box(Modifier.fillMaxWidth(frac).fillMaxHeight().clip(RoundedCornerShape(50)).background(Color.White))
+                    listOf(0.327f, 0.682f).forEach { f ->
+                        Box(
+                            Modifier.offset(x = maxWidth * f - 2.475.dp, y = 0.575.dp).size(4.95.dp)
+                                .clip(CircleShape).background(Color(0xFFD8B525)),
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.9.dp))
+                Row(Modifier.fillMaxWidth()) {
+                    Text(formatTime(scrubPos), color = Color.White, fontSize = 12.2.sp, lineHeight = 14.sp)
+                    Spacer(Modifier.weight(1f))
+                    Text("- " + formatTime((state.duration - scrubPos).coerceAtLeast(0)), color = Color.White, fontSize = 12.2.sp, lineHeight = 14.sp)
                 }
             }
         }
@@ -875,6 +1045,21 @@ private fun WebView.js(code: String) = evaluateJavascript("(function(){try{$code
 // ---------------------------------------------------------------- bits
 
 private enum class PlayerSheet { None, Speed, Tracks }
+
+/** Prime scrub-feedback double triangle (sharp corners, 11.8 x 10.3 dp) traced from the emulator's Prime player. */
+private val PrimeScrubForward: ImageVector = ImageVector.Builder("PrimeScrubForward", 11.8.dp, 10.3.dp, 24f, 24f).apply {
+    path(fill = SolidColor(Color.Black)) {
+        moveTo(0f, 0f); lineTo(12.78f, 12f); lineTo(0f, 24f); close()
+        moveTo(11.22f, 0f); lineTo(24f, 12f); lineTo(11.22f, 24f); close()
+    }
+}.build()
+
+private val PrimeScrubBack: ImageVector = ImageVector.Builder("PrimeScrubBack", 11.8.dp, 10.3.dp, 24f, 24f).apply {
+    path(fill = SolidColor(Color.Black)) {
+        moveTo(24f, 0f); lineTo(11.22f, 12f); lineTo(24f, 24f); close()
+        moveTo(12.78f, 0f); lineTo(0f, 12f); lineTo(12.78f, 24f); close()
+    }
+}.build()
 
 private fun Modifier.pointerInputTap(onTap: () -> Unit) = this.then(
     Modifier.pointerInput(Unit) { detectTapGestures { onTap() } },

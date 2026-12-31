@@ -321,10 +321,12 @@ fun AppNav() {
             composable(Routes.NEW_HOT) { NewHotScreen(nav) }
             composable(Routes.PRIME) { PrimeApp(onExit = { nav.back() }) }
             composable(Routes.HOTSTAR) {
-                com.netflix.app.hotstar.ui.HotstarHome(
-                    onExit = { nav.back() },
-                    onPlayOffline = { id -> nav.offline(id) },
-                )
+                com.netflix.app.hotstar.ui.HotstarWidthScale {
+                    com.netflix.app.hotstar.ui.HotstarHome(
+                        onExit = { nav.back() },
+                        onPlayOffline = { id -> nav.offline(id) },
+                    )
+                }
             }
             composable(Routes.DOWNLOADS) { DownloadsScreen(nav) }
             composable(

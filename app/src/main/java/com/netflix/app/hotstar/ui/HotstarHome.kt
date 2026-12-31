@@ -68,6 +68,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -81,6 +82,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.netflix.app.R
 import com.netflix.app.data.DownloadMeta
 import com.netflix.app.data.OfflineDownloads
 import com.netflix.app.hotstar.data.ContinueEntry
@@ -102,8 +104,24 @@ private val TopInk = Color(0xFF121116)
 private val TextDim = Color(0xFFAEB4C7)
 private val ChipStroke = Color(0xFF2A2F45)
 private val NavTint = Color(0xFF8991AA)
-private val HsLanguages = listOf("All", "Hindi", "English", "Tamil", "Telugu", "Malayalam")
-private val HsGenres = listOf("All", "Romance", "Drama", "Thriller", "Horror", "Comedy")
+private val HsHeading = Color(0xFFE1E6F0)
+// Top 10 rail metrics, measured off the original app (1080 px @ 420 dpi ->
+// 2.625 px/dp): cell 387 px = 59 px number zone + 328 x 438 px poster, 11 px
+// gap, poster radius 10 px; heading/chip rhythm below.
+private val Top10Languages = listOf("Tamil", "Korean", "English", "Hindi", "Telugu", "Malayalam")
+private val TopCellW = 147.4.dp      // 387 px
+private val TopPosterW = 125.dp      // 328 px
+private val TopPosterH = 166.86.dp   // 438 px
+private val TopPosterRadius = 3.8.dp // 10 px
+private val TopCellGap = 4.2.dp      // 11 px
+private val RankGradientColors = intArrayOf(
+    0xFFF6F6F7.toInt(), 0xFFF7F7F8.toInt(), 0xFFF5F5F6.toInt(), 0xFFECEDEE.toInt(),
+    0xFFE1E3E5.toInt(), 0xFFD5D7DB.toInt(), 0xFFC6C8CD.toInt(), 0xFFB8BBC1.toInt(),
+    0xFFA8ABB2.toInt(), 0xFF9CA0A8.toInt(), 0xFF9397A0.toInt(),
+)
+private val RankGradientStops = floatArrayOf(
+    0f, 0.136f, 0.232f, 0.328f, 0.424f, 0.52f, 0.616f, 0.712f, 0.808f, 0.904f, 1f,
+)
 
 /**
  * JioHotstar front end. Mirrors the app's home: the two brand pills, the
@@ -850,12 +868,16 @@ private fun Rail(
     showHeader: Boolean = true,
 ) {
     if (showHeader) {
+        // Real section heading: Inter SemiBold, 34 px cap height (17.7 sp),
+        // #E1E6F0, ink starting 32 px in; 90 px below the previous card row and
+        // 36 px above this row's cards.
         Text(
             title,
-            color = Color.White,
-            fontSize = 20.sp,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(start = 16.dp, top = 22.dp, bottom = 10.dp),
+            color = HsHeading,
+            fontSize = 17.7.sp,
+            fontWeight = FontWeight.SemiBold,
+            fontFamily = HsInter,
+            modifier = Modifier.padding(start = 12.2.dp, top = 28.8.dp, bottom = 8.2.dp),
         )
     }
     LazyRow(
@@ -882,44 +904,105 @@ private fun Rail(
 
 @Composable
 private fun Top10Rail(items: List<HsTitle>, onOpen: (HsTitle) -> Unit) {
-    Text(
-        "Top 10 in India Today",
-        color = Color.White,
-        fontSize = 20.sp,
-        fontWeight = FontWeight.Bold,
-        modifier = Modifier.padding(start = 16.dp, top = 22.dp, bottom = 10.dp),
-    )
-    ChipRow(HsLanguages, topPadding = 0.dp)
-    Spacer(Modifier.height(12.dp))
+    // Title row: Inter SemiBold 17.7 sp #E1E6F0 — 476 px ink width and 34 px cap
+    // height on the original — plus the thin right chevron (17 x 31 px ink,
+    // 54 px from the right edge). Cap top sits 80 px above the chips, chips
+    // 42 px above the posters.
+    Row(
+        Modifier.fillMaxWidth().padding(start = 12.2.dp, end = 20.2.dp, top = 10.4.dp, bottom = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            "Top 10 in India Today",
+            color = HsHeading,
+            fontSize = 17.7.sp,
+            fontWeight = FontWeight.SemiBold,
+            fontFamily = HsInter,
+            letterSpacing = 0.3.sp,
+        )
+        Spacer(Modifier.weight(1f))
+        Canvas(Modifier.size(width = 6.9.dp, height = 11.8.dp)) {
+            val st = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+            val inset = 0.8.dp.toPx()
+            val p = Path().apply {
+                moveTo(inset, inset)
+                lineTo(size.width - inset, size.height / 2f)
+                lineTo(inset, size.height - inset)
+            }
+            drawPath(p, HsHeading, style = st)
+        }
+    }
+    ChipRow(Top10Languages)
+    Spacer(Modifier.height(16.dp))
     LazyRow(
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(horizontal = 12.2.dp),
+        horizontalArrangement = Arrangement.spacedBy(TopCellGap),
     ) {
         itemsIndexed(items, key = { _, it -> it.id }) { index, item ->
-            Row(verticalAlignment = Alignment.Bottom) {
-                Text(
-                    "${index + 1}",
-                    color = Color.White,
-                    fontSize = 58.sp,
-                    fontWeight = FontWeight.Black,
-                    modifier = Modifier
-                        .width(34.dp)
-                        .graphicsLayer { translationX = 14.dp.toPx() }
-                        .padding(bottom = 2.dp),
+            TopRankCell(index + 1, item, onOpen)
+        }
+    }
+}
+
+/**
+ * One Top 10 card: 125 x 166.86 dp poster (3.8 dp radius) with a 22.5 dp number
+ * zone to its left (cell 147.4 dp). The rank numeral is drawn OVER the poster's
+ * bottom-left corner — Inter SemiBold ~63 sp with a 1.7 dp embolden stroke (the
+ * app ships no bold face) and the measured #F7F7F8 -> #9397A0 vertical gradient.
+ * Ink targets from the original: single digits start 19 px into the cell,
+ * "10" has '1' ink at 0 px and '0' ink at 67 px; the digits stand on the
+ * poster's bottom edge.
+ */
+@Composable
+private fun TopRankCell(rank: Int, item: HsTitle, onOpen: (HsTitle) -> Unit) {
+    val context = LocalContext.current
+    Box(
+        Modifier.width(TopCellW).height(TopPosterH).clickable { onOpen(item) },
+    ) {
+        Box(
+            Modifier.align(Alignment.TopEnd).width(TopPosterW).height(TopPosterH)
+                .clip(RoundedCornerShape(TopPosterRadius)).background(Color(0xFF12162A)),
+        ) {
+            AsyncImage(
+                model = item.poster(),
+                contentDescription = item.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        Canvas(Modifier.matchParentSize()) {
+            val label = rank.toString()
+            val inkBottom = size.height - 0.76.dp.toPx() // ink ends 2 px above the poster edge
+            val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                typeface = context.resources.getFont(R.font.inter_semibold)
+                textSize = 63.7.sp.toPx()
+                style = android.graphics.Paint.Style.FILL_AND_STROKE
+                strokeWidth = 1.7.dp.toPx()
+                strokeJoin = android.graphics.Paint.Join.ROUND
+                shader = android.graphics.LinearGradient(
+                    0f, inkBottom - 47.6.dp.toPx(), 0f, inkBottom,
+                    RankGradientColors, RankGradientStops,
+                    android.graphics.Shader.TileMode.CLAMP,
                 )
-                Box(
-                    Modifier.width(132.dp).aspectRatio(0.72f)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Color(0xFF12162A))
-                        .clickable { onOpen(item) },
-                ) {
-                    AsyncImage(
-                        model = item.poster(),
-                        contentDescription = item.title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                }
+            }
+            val half = paint.strokeWidth / 2f
+            val bounds = android.graphics.Rect()
+            val targets = if (label.length == 1) {
+                floatArrayOf(7.05.dp.toPx())                       // ink starts 19 px into the cell
+            } else {
+                floatArrayOf(0f, 25.14.dp.toPx())                  // '1' at 0 px, '0' ink at 67 px
+            }
+            val native = drawContext.canvas.nativeCanvas
+            // Shared baseline: flat digits ('1', '2') stand on inkBottom, round
+            // digits ('0', '3', '6', '8', '9') keep their natural overshoot.
+            val baseline = inkBottom - half
+            for (i in label.indices) {
+                val ch = label.substring(i, i + 1)
+                paint.getTextBounds(ch, 0, 1, bounds)
+                // getTextBounds is the glyph outline; the centred embolden stroke
+                // adds half its width on every side.
+                val x = targets[i] - bounds.left + half
+                native.drawText(ch, x, baseline, paint)
             }
         }
     }
@@ -967,28 +1050,35 @@ private fun WideBanner(item: HsTitle, onOpen: (HsTitle) -> Unit) {
 }
 
 @Composable
-private fun ChipRow(labels: List<String>, topPadding: Dp = 4.dp) {
+private fun ChipRow(labels: List<String>, topPadding: Dp = 0.dp) {
+    // Real language chips: 95 px tall (36.2 dp), 16 px radius (6.1 dp), 21 px
+    // gap (8 dp), 32 px left inset (12.2 dp), 35 px side padding (13.3 dp),
+    // 3 px border (1.14 dp). Selected: #222326 fill / #707A94 border / #E1E6F0
+    // text; rest: #16181F / #202228 / #8F98B2. Inter Medium 35 px (13.3 sp).
     var selected by remember { mutableIntStateOf(0) }
     LazyRow(
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = topPadding, bottom = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier.padding(top = topPadding),
+        contentPadding = PaddingValues(start = 12.2.dp, end = 12.2.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        items(labels) { label ->
-            val index = labels.indexOf(label)
+        itemsIndexed(labels) { index, label ->
             val active = index == selected
+            val shape = RoundedCornerShape(6.1.dp)
             Box(
-                Modifier.height(36.dp)
-                    .clip(RoundedCornerShape(9.dp))
-                    .background(if (active) Color(0xFF1A2138) else Color(0xFF0C1020))
-                    .border(1.dp, if (active) Color(0xFF3A4160) else ChipStroke, RoundedCornerShape(9.dp))
+                Modifier.height(36.2.dp)
+                    .clip(shape)
+                    .background(if (active) Color(0xFF222326) else Color(0xFF16181F))
+                    .border(1.14.dp, if (active) Color(0xFF707A94) else Color(0xFF202228), shape)
                     .clickable { selected = index }
-                    .padding(horizontal = 16.dp),
+                    .padding(horizontal = 12.3.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     label,
-                    color = if (active) Color.White else Color(0xFFC3C8D6),
-                    fontSize = 14.sp,
+                    color = if (active) HsHeading else Color(0xFF8F98B2),
+                    fontSize = 14.0.sp,
+                    fontWeight = FontWeight.Medium,
+                    fontFamily = HsInter,
                 )
             }
         }

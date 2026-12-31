@@ -189,6 +189,16 @@ object AppIcons {
         line(2.2f) { moveTo(20f, 12f); lineTo(5f, 12f) }
         line(2.2f) { moveTo(11f, 6f); lineTo(5f, 12f); lineTo(11f, 18f) }
     }
+    /**
+     * Detail-page back arrow traced 1:1 from the real Netflix phone frame
+     * (1080 px @ 3 px/dp): 48 x 48 px ink = 16 dp, 6 px = 2 dp stroke, round-capped
+     * head whose tips sit half the ink width from the tip, flat butt-ended shaft.
+     * At 24 dp the ink spans 16 dp (4..20 in the 24 unit box).
+     */
+    val NfBack: ImageVector = vec("NfBack") {
+        lineButt(2f) { moveTo(20f, 12f); lineTo(5f, 12f) }
+        line(2f) { moveTo(12f, 5f); lineTo(5f, 12f); lineTo(12f, 19f) }
+    }
     val ChevronRight: ImageVector = vec("ChevronRight") {
         line(2f) { moveTo(9f, 5.5f); lineTo(16f, 12f); lineTo(9f, 18.5f) }
     }
@@ -486,6 +496,18 @@ private fun ImageVector.Builder.line(w: Float = 1.9f, p: PathBuilder.() -> Unit)
         strokeLineWidth = w,
         strokeLineCap = StrokeCap.Round,
         strokeLineJoin = StrokeJoin.Round,
+        pathBuilder = p,
+    )
+}
+
+/** Outlined stroke path with flat ends (the real back arrow's shaft is cut square). */
+private fun ImageVector.Builder.lineButt(w: Float = 1.9f, p: PathBuilder.() -> Unit) {
+    path(
+        fill = null,
+        stroke = SolidColor(Color.Black),
+        strokeLineWidth = w,
+        strokeLineCap = StrokeCap.Butt,
+        strokeLineJoin = StrokeJoin.Miter,
         pathBuilder = p,
     )
 }
